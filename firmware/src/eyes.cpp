@@ -77,11 +77,14 @@ static float sdSeg(float px, float py, const float *p) {
 static float sdArc(float px, float py, const float *p) {
   // 중심 (cx,cy), 반지름 R, 두께의 반 half, 가운데 방향 dir, 벌어진 각의 반 ap
   float dx = px - p[0], dy = py - p[1];
+  float rho = sqrtf(dx * dx + dy * dy);
+  float band = fabsf(rho - p[2]) - p[3];
+  if (band > 12) return band;  // 고리에서 멀면 각도 계산 생략 (빠르게)
   float phi = atan2f(dy, dx) - p[4];
   while (phi > PI) phi -= 2 * PI;
   while (phi < -PI) phi += 2 * PI;
   if (fabsf(phi) <= p[5]) {
-    return fabsf(sqrtf(dx * dx + dy * dy) - p[2]) - p[3];
+    return band;
   }
   float ea = p[4] + (phi > 0 ? p[5] : -p[5]);
   float ex = p[0] + p[2] * cosf(ea), ey = p[1] + p[2] * sinf(ea);
@@ -184,7 +187,7 @@ static float primDist(const Prim &pr, float x, float y) {
 // ---------------------------------------------------------------
 // 도형 묶음(Group): 한 덩어리로 칠해지는 도형들 (예: 눈 하나, 'z' 글자 하나)
 // ---------------------------------------------------------------
-enum GroupColor { C_EYE, C_DIM, C_TEAR };
+enum GroupColor { C_EYE, C_DIM, C_TEAR, C_RING, C_TRACK };
 
 struct Group {
   Prim prims[8];
@@ -280,7 +283,7 @@ static void addPills(Scene &sc, const Pill &pl) {
 }
 
 // ---------------------------------------------------------------
-// 눈 아래 글자: 눈과 같은 발광 선으로 그린 7분할 숫자
+// 시간 글자: 눈과 같은 발광 선으로 그린 7분할 숫자 (크기 k배)
 // ---------------------------------------------------------------
 static const float GLYPH_W = 12, GLYPH_H = 22, STROKE = 2.2f;
 
@@ -302,19 +305,23 @@ static uint8_t segBits(char ch) {
   return 0;
 }
 
-static void addGlyph(Scene &sc, char ch, float x, float y) {
-  const float w = GLYPH_W, h = GLYPH_H, m = h / 2, r = STROKE;
+static void addGlyph(Scene &sc, char ch, float x, float y, float k) {
+  const float w = GLYPH_W * k, h = GLYPH_H * k, m = h / 2, r = STROKE * k;
   if (ch == ' ') return;
-  Group &g = sc.add(C_EYE, false);  // 글자는 발광 없이 또렷하게
-  if (ch == ':') { circle(g, x + 2, y + h * 0.3f, 2.4f); circle(g, x + 2, y + h * 0.75f, 2.4f); return; }
-  if (ch == '/') { seg(g, x + 10, y, x, y + h, r); return; }
-  if (ch == '@') { ring(g, x + 6.5f, y + m, 6.5f, r); ring(g, x + 19.5f, y + m, 6.5f, r); return; }
+  Group &g = sc.add();
+  if (ch == ':') { circle(g, x + 2 * k, y + h * 0.3f, 2.4f * k); circle(g, x + 2 * k, y + h * 0.75f, 2.4f * k); return; }
+  if (ch == '/') { seg(g, x + 10 * k, y, x, y + h, r); return; }
+  if (ch == '@') { ring(g, x + 6.5f * k, y + m, 6.5f * k, r); ring(g, x + 19.5f * k, y + m, 6.5f * k, r); return; }
   if (ch == 'm') {  // 소문자 m: 가운데 줄 아래에 기둥 셋
-    float mw = 14;
+    float mw = 14 * k;
     seg(g, x, y + m, x + mw, y + m, r);
     seg(g, x, y + m, x, y + h, r);
     seg(g, x + mw / 2, y + m, x + mw / 2, y + h, r);
     seg(g, x + mw, y + m, x + mw, y + h, r);
+    return;
+  }
+  if (ch == '1') {  // 1은 칸 가운데에 세로줄 하나 (오른쪽에 붙으면 숫자 사이가 벌어져 보여서)
+    seg(g, x + w / 2, y, x + w / 2, y + h, r);
     return;
   }
   uint8_t b = segBits(ch);
@@ -327,15 +334,17 @@ static void addGlyph(Scene &sc, char ch, float x, float y) {
   if (b & 0x40) seg(g, x, y + m, x + w, y + m, r);
 }
 
-// 글자를 가운데 정렬해서 y 위치에 넣기
-static void addText(Scene &sc, const char *s, float y) {
+// 글자를 화면 한가운데에 크게: 최대 maxK배, 너비가 maxW를 넘지 않게 자동으로 줄이기
+static void addBigText(Scene &sc, const char *s, float maxK, float maxW) {
   float total = 0;
   for (const char *p = s; *p; p++) total += glyphAdvance(*p);
-  float lastGap = 6;
-  float x = 120 - (total - lastGap) / 2;
+  total -= 6;  // 마지막 글자 뒤 빈칸
+  float k = fminf(maxK, maxW / total);
+  float x = 120 - total * k / 2;
+  float y = 120 - GLYPH_H * k / 2;
   for (const char *p = s; *p; p++) {
-    addGlyph(sc, *p, x, y);
-    x += glyphAdvance(*p);
+    addGlyph(sc, *p, x, y, k);
+    x += glyphAdvance(*p) * k;
   }
 }
 
@@ -348,13 +357,19 @@ static void renderScene(Canvas &c, const Scene &sc, float squash, float squashCy
   const uint16_t tearC = rgb565(COLOR_TEAR);
   const uint16_t bgC = rgb565(COLOR_SCREEN);
   const uint16_t dimC = blend(90, glowC, bgC);
+  const uint16_t ringC = rgb565(COLOR_RING);
+  const uint16_t trackC = blend(45, ringC, bgC);
   const float G = GLOW_RADIUS;
   float s = fmaxf(squash, 0.04f);
 
   for (int gi = 0; gi < sc.n; gi++) {
     const Group &g = sc.groups[gi];
     if (g.n == 0) continue;
-    uint16_t col = g.color == C_EYE ? eyeC : (g.color == C_DIM ? dimC : tearC);
+    uint16_t col = eyeC;
+    if (g.color == C_DIM) col = dimC;
+    else if (g.color == C_TEAR) col = tearC;
+    else if (g.color == C_RING) col = ringC;
+    else if (g.color == C_TRACK) col = trackC;
     float pad = (g.glow ? G : 0) + 2;
 
     // 이 묶음이 차지하는 범위만 계산 (빠르게)
@@ -368,10 +383,32 @@ static void renderScene(Canvas &c, const Scene &sc, float squash, float squashCy
     int x0 = (int)fmaxf(0, floorf(bx0 - pad)), x1 = (int)fminf(239, ceilf(bx1 + pad));
     int y0 = (int)fmaxf(0, floorf(by0 - pad)), y1 = (int)fminf(239, ceilf(by1 + pad));
 
+    // 고리 모양 묶음(링)은 고리 근처 띠만 계산 (화면 전체를 돌지 않게)
+    bool annulus = s >= 1 && (g.prims[0].type == P_RING || g.prims[0].type == P_ARC);
+    float acx = g.prims[0].p[0], acy = g.prims[0].p[1];
+    float aRi = annulus ? g.prims[0].p[2] - g.prims[0].p[3] - pad : 0;
+    float aRo = annulus ? g.prims[0].p[2] + g.prims[0].p[3] + pad : 0;
+    for (int i = 1; i < g.n && annulus; i++) {
+      const Prim &pr = g.prims[i];
+      if (!(pr.type == P_RING || pr.type == P_ARC) || pr.p[0] != acx || pr.p[1] != acy) annulus = false;
+      aRi = fminf(aRi, pr.p[2] - pr.p[3] - pad);
+      aRo = fmaxf(aRo, pr.p[2] + pr.p[3] + pad);
+    }
+    if (aRo < 40) annulus = false;  // 작은 고리(눈)는 그냥 계산
+
     for (int y = y0; y <= y1; y++) {
       float py = squashCy + (y + 0.5f - squashCy) / s;  // 납작하게 할 때는 세로를 늘려서 계산
+      float skipL = 1e9f, skipR = -1e9f;  // 이 줄에서 건너뛸 가운데 구간 (고리 안쪽)
+      if (annulus) {
+        float dy = py - acy;
+        if (fabsf(dy) < aRi) {
+          float xi = sqrtf(aRi * aRi - dy * dy);
+          skipL = acx - xi; skipR = acx + xi;
+        }
+      }
       for (int x = x0; x <= x1; x++) {
         float px = x + 0.5f;
+        if (px > skipL && px < skipR) { x = (int)skipR; continue; }
         float d = 1e9f;
         for (int i = 0; i < g.n; i++) {
           const Prim &pr = g.prims[i];
@@ -668,6 +705,24 @@ void Eyes::draw(Canvas &c) {
   c.fill(rgb565(COLOR_SCREEN));
   static Scene sc;  // 크기가 커서 static으로 (작업 공간 아끼기)
   sc.n = 0;
+
+  // 시간 화면: 눈 없이 숫자만 크게 + 둘레 링에 남은 비율
+  if (overlay[0]) {
+    if (ringFrac >= 0) {
+      const float RR = RING_RADIUS, half = RING_WIDTH / 2.0f;
+      Group &track = sc.add(C_TRACK, false);  // 바탕 고리 (전체 100%)
+      ring(track, 120, 120, RR, half);
+      float f = clampf(ringFrac, 0, 1);
+      if (f > 0.002f) {  // 12시에서 시계 방향으로 남은 만큼
+        Group &g = sc.add(C_RING, false);
+        float ap = PI * f;  // 벌어진 각의 반
+        arc(g, 120, 120, RR, half, -PI / 2 + ap, ap);
+      }
+    }
+    addBigText(sc, overlay, BIG_TEXT_SCALE, BIG_TEXT_MAX_W);
+    renderScene(c, sc, 1, 120);
+    return;
+  }
   float t = (nowMs - shownStart) / 1000.0f;
   const float L = 120 - EYE_SPREAD, R = 120 + EYE_SPREAD, CY = 120;
 
@@ -791,16 +846,11 @@ void Eyes::draw(Canvas &c) {
     }
   }
 
-  // 눈은 납작해져도 글자는 그대로 보이게 따로 칠하기
   renderScene(c, sc, squash, CY);
-  if (overlay[0]) {
-    sc.n = 0;
-    addText(sc, overlay, 184);
-    renderScene(c, sc, 1, CY);
-  }
 }
 
-void Eyes::setOverlay(const char *text) {
+void Eyes::setOverlay(const char *text, float ring) {
+  ringFrac = ring;
   if (!text) { overlay[0] = 0; return; }
   int i = 0;
   for (; text[i] && i < (int)sizeof(overlay) - 1; i++) overlay[i] = text[i];

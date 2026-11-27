@@ -73,8 +73,9 @@ class Eyes {
 
   Expression current() const { return want; }
 
-  // 눈 아래에 띄울 짧은 글자 (숫자 0-9, ':', '/', 'h', 'm', ' ', '@'=∞). nullptr면 숨김
-  void setOverlay(const char *text);
+  // 시간 화면: 눈 대신 크게 띄울 글자 (숫자 0-9, ':', '/', 'h', 'm', ' ', '@'=∞). nullptr면 눈으로
+  // ring: 둘레 링에 보여 줄 남은 비율 (0~1). 음수면 링 없음
+  void setOverlay(const char *text, float ring = -1);
 
   // 매 프레임: 계산 → 그리기
   void update(uint32_t now);
@@ -113,4 +114,5 @@ class Eyes {
 
   uint32_t seedState = 1;
   char overlay[16] = {0};
+  float ringFrac = -1;
 };

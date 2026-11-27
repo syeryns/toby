@@ -64,27 +64,46 @@ uint32_t Study::restMs(uint32_t now) const {
 // ---------------------------------------------------------------
 // 화면에 잠깐 띄울 글자
 // ---------------------------------------------------------------
-void Study::show(const char *s, uint32_t now, uint32_t ms) {
-  strncpy(text, s, sizeof(text) - 1);
-  text[sizeof(text) - 1] = 0;
+void Study::show(Overlay kind, uint32_t now, uint32_t ms, const char *s) {
+  ovKind = kind;
   textUntil = now + ms;
+  if (s) {
+    strncpy(text, s, sizeof(text) - 1);
+    text[sizeof(text) - 1] = 0;
+  }
 }
 
 // 밀리초 → "MM:SS" (빠른 시험 모드면 실제 분처럼 보이게 늘려서)
-void Study::showTime(uint32_t ms, uint32_t now, uint32_t showMs) {
+void Study::formatTime(uint32_t ms) {
   uint32_t sec = (uint32_t)((uint64_t)ms * 60000 / MINUTE_MS / 1000);
-  char buf[16];
-  snprintf(buf, sizeof(buf), "%02u:%02u", (unsigned)(sec / 60), (unsigned)(sec % 60));
-  show(buf, now, showMs);
+  snprintf(text, sizeof(text), "%02u:%02u", (unsigned)(sec / 60), (unsigned)(sec % 60));
 }
 
-// 오늘 누계 → "2h 13m" (1시간 안 되면 "13m")
-void Study::showToday(uint32_t now) {
-  uint32_t min = (uint32_t)((uint64_t)todayStudyMs(now) * 60000 / MINUTE_MS / 60000);
-  char buf[16];
-  if (min >= 60) snprintf(buf, sizeof(buf), "%uh %um", (unsigned)(min / 60), (unsigned)(min % 60));
-  else           snprintf(buf, sizeof(buf), "%um", (unsigned)min);
-  show(buf, now, INFO_SHOW_MS);
+static uint32_t left(uint32_t done, uint32_t len) { return done < len ? len - done : 0; }
+
+const char *Study::overlay(uint32_t now) {
+  if (ovKind == OV_NONE || now >= textUntil) return nullptr;
+  switch (ovKind) {
+    case OV_STUDY_LEFT: formatTime(left(blockStudyMs(now), studyLenMs())); break;
+    case OV_STUDY_DONE: formatTime(blockStudyMs(now)); break;
+    case OV_REST_LEFT:  formatTime(left(restMs(now), restLenMs())); break;
+    case OV_REST_DONE:  formatTime(restMs(now)); break;
+    case OV_TODAY: {  // 오늘 누계 → "2h 13m" (1시간 안 되면 "13m")
+      uint32_t min = (uint32_t)((uint64_t)todayStudyMs(now) * 60000 / MINUTE_MS / 60000);
+      if (min >= 60) snprintf(text, sizeof(text), "%uh %um", (unsigned)(min / 60), (unsigned)(min % 60));
+      else           snprintf(text, sizeof(text), "%um", (unsigned)min);
+      break;
+    }
+    default: break;  // OV_TEXT: 저장해 둔 글자 그대로
+  }
+  return text;
+}
+
+float Study::ringFraction(uint32_t now) const {
+  if (now >= textUntil) return -1;
+  if (ovKind == OV_STUDY_LEFT) return 1.0f - (float)blockStudyMs(now) / studyLenMs();
+  if (ovKind == OV_REST_LEFT)  return 1.0f - (float)restMs(now) / restLenMs();
+  return -1;
 }
 
 // ---------------------------------------------------------------
@@ -95,7 +114,7 @@ void Study::startBlock(uint32_t now) {
   blockAccum = 0;
   runStart = now;
   // 시작할 때 타이머 숫자 3초: 뽀모도로는 남은 시간, 쭉 가기는 0부터
-  showTime(curMode == MODE_FLOW ? 0 : studyLenMs(), now, START_TIMER_MS);
+  show(curMode == MODE_FLOW ? OV_STUDY_DONE : OV_STUDY_LEFT, now, START_TIMER_MS);
 }
 
 void Study::startRest(uint32_t now) {
@@ -103,6 +122,7 @@ void Study::startRest(uint32_t now) {
   blockAccum = 0;
   st = ST_REST;
   restStart = now;
+  textUntil = 0;  // 공부 시간 표시가 떠 있었다면 닫기
 }
 
 void Study::endSession(uint32_t now) {
@@ -110,12 +130,13 @@ void Study::endSession(uint32_t now) {
   blockAccum = 0;
   st = ST_IDLE;
   wakeUntil = 0;
+  textUntil = 0;  // 보이던 시간도 닫기
 }
 
 void Study::cycleMode(uint32_t now) {
   selMode = (StudyMode)((selMode + 1) % MODE_COUNT);
   if (st == ST_IDLE) curMode = selMode;  // 대기 중이면 바로, 공부 중이면 다음 세션부터
-  show(modeLabel(selMode), now, MODE_NAME_MS);
+  show(OV_TEXT, now, MODE_NAME_MS, modeLabel(selMode));
 }
 
 // ---------------------------------------------------------------
@@ -144,6 +165,7 @@ void Study::tap(uint32_t now) {
         st = ST_STUDY;
         blockAccum = 0;
         runStart = now;
+        textUntil = 0;
       }
       // 뽀모도로 휴식 중 한 번 터치는 아무 일 없음
       break;
@@ -153,22 +175,14 @@ void Study::tap(uint32_t now) {
 void Study::doubleTap(uint32_t now) {
   switch (st) {
     case ST_IDLE:  // 오늘 누계
-      showToday(now);
+      show(OV_TODAY, now, INFO_SHOW_MS);
       break;
     case ST_STUDY:
     case ST_PAUSED:  // 남은 시간 (쭉 가기는 지난 시간)
-      if (curMode == MODE_FLOW) showTime(blockStudyMs(now), now, INFO_SHOW_MS);
-      else {
-        uint32_t done = blockStudyMs(now), len = studyLenMs();
-        showTime(done < len ? len - done : 0, now, INFO_SHOW_MS);
-      }
+      show(curMode == MODE_FLOW ? OV_STUDY_DONE : OV_STUDY_LEFT, now, INFO_SHOW_MS);
       break;
     case ST_REST:  // 남은 휴식 (쭉 가기는 쉰 시간)
-      if (curMode == MODE_FLOW) showTime(restMs(now), now, INFO_SHOW_MS);
-      else {
-        uint32_t done = restMs(now), len = restLenMs();
-        showTime(done < len ? len - done : 0, now, INFO_SHOW_MS);
-      }
+      show(curMode == MODE_FLOW ? OV_REST_DONE : OV_REST_LEFT, now, INFO_SHOW_MS);
       break;
   }
 }

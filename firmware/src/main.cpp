@@ -116,7 +116,7 @@ void loop() {
     eyes.setExpression(face, now);
     lastFace = face;
   }
-  eyes.setOverlay(study.overlay(now));
+  eyes.setOverlay(study.overlay(now), study.ringFraction(now));
 
   // 4) 그리기
   eyes.update(now);

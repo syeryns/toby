@@ -33,17 +33,20 @@ class Study {
   uint32_t studyLenMs() const;                // 뽀모도로 공부 길이
   uint32_t restLenMs() const;                 // 뽀모도로 휴식 길이
 
-  // 화면에 잠깐 띄울 글자 (없으면 nullptr)
-  const char *overlay(uint32_t now) const { return now < textUntil ? text : nullptr; }
+  // 화면에 잠깐 띄울 글자 (없으면 nullptr). 남은 시간은 보이는 동안 실시간으로 줄어요
+  const char *overlay(uint32_t now);
+  // 둘레 링에 보여 줄 남은 비율 0~1 (뽀모도로 남은 시간을 보여 줄 때만, 아니면 -1)
+  float ringFraction(uint32_t now) const;
 
  private:
   void startBlock(uint32_t now);   // 공부 구간 시작
   void startRest(uint32_t now);    // 휴식 시작
   void endSession(uint32_t now);
   void cycleMode(uint32_t now);
-  void show(const char *s, uint32_t now, uint32_t ms);
-  void showTime(uint32_t ms, uint32_t now, uint32_t showMs);
-  void showToday(uint32_t now);
+  // 화면에 띄울 것의 종류
+  enum Overlay { OV_NONE, OV_TEXT, OV_TODAY, OV_STUDY_LEFT, OV_STUDY_DONE, OV_REST_LEFT, OV_REST_DONE };
+  void show(Overlay kind, uint32_t now, uint32_t ms, const char *s = nullptr);
+  void formatTime(uint32_t ms);
 
   StudyState st = ST_IDLE;
   StudyMode curMode = MODE_25_5;
@@ -55,6 +58,7 @@ class Study {
   uint32_t todayAccum = 0;  // 끝난 공부 구간들의 합
   uint32_t wakeUntil = 0;
 
+  Overlay ovKind = OV_NONE;
   char text[16] = {0};
   uint32_t textUntil = 0;
 };
