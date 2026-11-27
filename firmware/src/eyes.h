@@ -73,6 +73,9 @@ class Eyes {
 
   Expression current() const { return want; }
 
+  // 눈 아래에 띄울 짧은 글자 (숫자 0-9, ':', '/', 'h', 'm', ' ', '@'=∞). nullptr면 숨김
+  void setOverlay(const char *text);
+
   // 매 프레임: 계산 → 그리기
   void update(uint32_t now);
   void draw(Canvas &c);
@@ -109,4 +112,5 @@ class Eyes {
   float lookX = 0, lookY = 0;
 
   uint32_t seedState = 1;
+  char overlay[16] = {0};
 };

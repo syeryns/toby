@@ -1,16 +1,19 @@
-// 토비 펌웨어 2단계: 눈 그리기 + 깜빡임 + 표정 전환 (Figma 표정 시트 v3 기준)
-// 시험용: 화면을 한 번 누를 때마다 다음 표정으로 넘어가요.
-// (언제 어떤 표정을 보일지는 3·4단계에서 상태·센서와 연결해요)
+// 토비 펌웨어 3단계: 상태 기계 + 터치 제스처 + 타이머
+// 흐름: 터치 칩 → 제스처 구분(gesture) → 상태 기계(study) → 얼굴(eyes)
 
 #include <Arduino.h>
 #include <Wire.h>
 #include <TFT_eSPI.h>
 #include "../config.h"
 #include "eyes.h"
+#include "gesture.h"
+#include "study.h"
 
 TFT_eSPI tft;
 TFT_eSprite frame(&tft);  // 보이지 않는 종이: 여기에 다 그린 뒤 한 번에 화면으로 보내요
 Eyes eyes;
+GestureDetector gestures;
+Study study;
 
 // eyes.cpp가 그림을 그릴 수 있게 스프라이트를 Canvas 모양으로 감싸기
 struct SpriteCanvas : Canvas {
@@ -37,59 +40,37 @@ void touchBegin() {
   Wire.begin(TOUCH_SDA, TOUCH_SCL);
 }
 
-bool touchRead(int &rawX, int &rawY) {
+bool touchRead() {
   Wire.beginTransmission(CST816S_ADDR);
-  Wire.write(0x02);
+  Wire.write(0x02);  // 손가락 개수
   if (Wire.endTransmission(false) != 0) return false;
-  if (Wire.requestFrom(CST816S_ADDR, (uint8_t)5) != 5) return false;
-  uint8_t fingers = Wire.read();
-  uint8_t xh = Wire.read(), xl = Wire.read();
-  uint8_t yh = Wire.read(), yl = Wire.read();
-  if (fingers == 0) return false;
-  rawX = ((xh & 0x0F) << 8) | xl;
-  rawY = ((yh & 0x0F) << 8) | yl;
-  return true;
+  if (Wire.requestFrom(CST816S_ADDR, (uint8_t)1) != 1) return false;
+  return Wire.read() > 0;
 }
 
 // ---------------------------------------------------------------
-// 시험용: 표정 차례로 보여 주기
+// 상태 → 표정 (PRD "상황별 표정")
 // ---------------------------------------------------------------
-Expression testExpr = EXPR_DEFAULT;
-
-void showExpression(Expression e, unsigned long now) {
-  switch (e) {
-    case EXPR_WAKE:
-      eyes.setExpression(EXPR_DEFAULT, now);
-      eyes.play(e, WAKE_MS, now);
-      Serial.printf("[표정] %s — %d초 뒤 기본으로\n", expressionName(e), WAKE_MS / 1000);
-      break;
-    case EXPR_CHEER:
-      eyes.setExpression(EXPR_DEFAULT, now);
-      eyes.play(e, CHEER_MS, now);
-      Serial.printf("[표정] %s — %d초 뒤 기본으로\n", expressionName(e), CHEER_MS / 1000);
-      break;
-    case EXPR_NOD:
-      eyes.setExpression(EXPR_DEFAULT, now);
-      eyes.play(e, NOD_MS, now);
-      Serial.printf("[표정] %s — %d초 뒤 기본으로\n", expressionName(e), NOD_MS / 1000);
-      break;
-    default:
-      eyes.setExpression(e, now);
-      Serial.printf("[표정] %s\n", expressionName(e));
-      break;
+Expression faceFor(uint32_t now) {
+  switch (study.state()) {
+    case ST_STUDY:  return study.waking(now) ? EXPR_WAKE : EXPR_FOCUS;
+    case ST_PAUSED: return EXPR_PAUSED;
+    case ST_REST:   return EXPR_REST;
+    default:        return EXPR_DEFAULT;
   }
 }
 
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("[toby] 2단계: 눈 시험");
+  Serial.println("[toby] 3단계: 상태 기계 + 터치 + 타이머");
+  if (FAST_TEST) Serial.println("[toby] ⚠ 빠른 시험 모드: 1분 = 1초");
 
   tft.init();
   tft.setRotation(SCREEN_ROTATION);
   tft.fillScreen(TFT_BLACK);
 
-  // 16비트 색 = 240x240 그림 한 장에 약 115KB. 보라 발광의 부드러운 색 변화를 담으려면 필요해요.
+  // 16비트 색 = 240x240 그림 한 장에 약 115KB
   frame.setColorDepth(16);
   if (frame.createSprite(240, 240) == nullptr) {
     Serial.println("[toby] 오류: 그림 메모리를 못 잡았어요");
@@ -97,39 +78,51 @@ void setup() {
   }
 
   touchBegin();
-  eyes.begin(millis(), esp_random());
-
-  Serial.println("[toby] 화면을 한 번 누를 때마다 다음 표정이 나와요. 순서:");
-  for (int i = 0; i < EXPR_COUNT; i++) {
-    Serial.printf("  %2d. %s\n", i + 1, expressionName((Expression)i));
-  }
-  showExpression(testExpr, millis());
+  uint32_t now = millis();
+  eyes.begin(now, esp_random());
+  study.begin(now);
+  Serial.printf("[상태] %s · 모드 %s\n", stateName(study.state()), modeName(study.nextMode()));
 }
 
-bool wasTouching = false;
-unsigned long lastTap = 0;
-unsigned long fpsStart = 0;
+Expression lastFace = EXPR_DEFAULT;
+StudyState lastState = ST_IDLE;
+uint32_t fpsStart = 0;
 int frames = 0;
 
 void loop() {
-  unsigned long now = millis();
+  uint32_t now = millis();
 
-  // 터치: 손가락이 "닿는 순간"에만 한 번 넘기기
-  int rx, ry;
-  bool touching = touchRead(rx, ry);
-  if (touching && !wasTouching && now - lastTap > 250) {
-    lastTap = now;
-    testExpr = (Expression)((testExpr + 1) % EXPR_COUNT);
-    showExpression(testExpr, now);
+  // 1) 터치 → 제스처
+  Gesture g = gestures.update(now, touchRead());
+  if (g != G_NONE) {
+    if (g == G_TAP) study.tap(now);
+    else if (g == G_DOUBLE_TAP) study.doubleTap(now);
+    else if (g == G_LONG_PRESS) study.longPress(now);
+    Serial.printf("[터치] %s\n", gestureName(g));
   }
-  wasTouching = touching;
 
-  // 눈 계산 → 보이지 않는 종이에 그리기 → 화면으로 한 번에 보내기
+  // 2) 시간 흐름 (뽀모도로 자동 전환)
+  study.update(now);
+
+  if (study.state() != lastState || g == G_LONG_PRESS) {
+    lastState = study.state();
+    Serial.printf("[상태] %s · 지금 모드 %s · 다음 모드 %s\n", stateName(study.state()),
+                  modeName(study.mode()), modeName(study.nextMode()));
+  }
+
+  // 3) 상태에 맞는 표정과 글자
+  Expression face = faceFor(now);
+  if (face != lastFace) {
+    eyes.setExpression(face, now);
+    lastFace = face;
+  }
+  eyes.setOverlay(study.overlay(now));
+
+  // 4) 그리기
   eyes.update(now);
   eyes.draw(canvas);
   frame.pushSprite(0, 0);
 
-  // 1초마다 초당 프레임 수(FPS) 출력
   frames++;
   if (now - fpsStart >= 1000) {
     Serial.printf("[FPS] %d\n", frames);

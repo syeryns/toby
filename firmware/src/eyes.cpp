@@ -187,17 +187,17 @@ static float primDist(const Prim &pr, float x, float y) {
 enum GroupColor { C_EYE, C_DIM, C_TEAR };
 
 struct Group {
-  Prim prims[6];
+  Prim prims[8];
   int n = 0;
   uint8_t color = C_EYE;
   bool glow = true;
 };
 
 struct Scene {
-  Group groups[8];
+  Group groups[14];
   int n = 0;
   Group &add(uint8_t color = C_EYE, bool glow = true) {
-    Group &g = groups[n < 7 ? n++ : 7];
+    Group &g = groups[n < 13 ? n++ : 13];
     g.n = 0;
     g.color = color;
     g.glow = glow;
@@ -206,7 +206,7 @@ struct Scene {
 };
 
 static Prim &addPrim(Group &g, uint8_t type, float x0, float y0, float x1, float y1) {
-  Prim &pr = g.prims[g.n < 5 ? g.n++ : 5];
+  Prim &pr = g.prims[g.n < 7 ? g.n++ : 7];
   pr.type = type;
   pr.x0 = x0; pr.y0 = y0; pr.x1 = x1; pr.y1 = y1;
   return pr;
@@ -276,6 +276,66 @@ static void addPills(Scene &sc, const Pill &pl) {
     Prim &p = addPrim(g, P_PILL, cx - hw, cy - hh, cx + hw, cy + hh);
     p.p[0] = cx; p.p[1] = cy; p.p[2] = hw; p.p[3] = hh;
     p.p[4] = rT; p.p[5] = rB; p.p[6] = dL; p.p[7] = dR;
+  }
+}
+
+// ---------------------------------------------------------------
+// 눈 아래 글자: 눈과 같은 발광 선으로 그린 7분할 숫자
+// ---------------------------------------------------------------
+static const float GLYPH_W = 12, GLYPH_H = 22, STROKE = 2.2f;
+
+static float glyphAdvance(char ch) {
+  switch (ch) {
+    case ':': case ' ': return 9;
+    case '/': return 15;
+    case 'm': return 20;
+    case '@': return 30;
+    default:  return 18;
+  }
+}
+
+// 7분할: a 위, b 오른쪽 위, c 오른쪽 아래, d 아래, e 왼쪽 아래, f 왼쪽 위, g 가운데
+static uint8_t segBits(char ch) {
+  static const uint8_t digits[10] = {0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F};
+  if (ch >= '0' && ch <= '9') return digits[ch - '0'];
+  if (ch == 'h') return 0x74;
+  return 0;
+}
+
+static void addGlyph(Scene &sc, char ch, float x, float y) {
+  const float w = GLYPH_W, h = GLYPH_H, m = h / 2, r = STROKE;
+  if (ch == ' ') return;
+  Group &g = sc.add(C_EYE, false);  // 글자는 발광 없이 또렷하게
+  if (ch == ':') { circle(g, x + 2, y + h * 0.3f, 2.4f); circle(g, x + 2, y + h * 0.75f, 2.4f); return; }
+  if (ch == '/') { seg(g, x + 10, y, x, y + h, r); return; }
+  if (ch == '@') { ring(g, x + 6.5f, y + m, 6.5f, r); ring(g, x + 19.5f, y + m, 6.5f, r); return; }
+  if (ch == 'm') {  // 소문자 m: 가운데 줄 아래에 기둥 셋
+    float mw = 14;
+    seg(g, x, y + m, x + mw, y + m, r);
+    seg(g, x, y + m, x, y + h, r);
+    seg(g, x + mw / 2, y + m, x + mw / 2, y + h, r);
+    seg(g, x + mw, y + m, x + mw, y + h, r);
+    return;
+  }
+  uint8_t b = segBits(ch);
+  if (b & 0x01) seg(g, x, y, x + w, y, r);
+  if (b & 0x02) seg(g, x + w, y, x + w, y + m, r);
+  if (b & 0x04) seg(g, x + w, y + m, x + w, y + h, r);
+  if (b & 0x08) seg(g, x, y + h, x + w, y + h, r);
+  if (b & 0x10) seg(g, x, y + m, x, y + h, r);
+  if (b & 0x20) seg(g, x, y, x, y + m, r);
+  if (b & 0x40) seg(g, x, y + m, x + w, y + m, r);
+}
+
+// 글자를 가운데 정렬해서 y 위치에 넣기
+static void addText(Scene &sc, const char *s, float y) {
+  float total = 0;
+  for (const char *p = s; *p; p++) total += glyphAdvance(*p);
+  float lastGap = 6;
+  float x = 120 - (total - lastGap) / 2;
+  for (const char *p = s; *p; p++) {
+    addGlyph(sc, *p, x, y);
+    x += glyphAdvance(*p);
   }
 }
 
@@ -606,7 +666,8 @@ void Eyes::update(uint32_t now) {
 // ---------------------------------------------------------------
 void Eyes::draw(Canvas &c) {
   c.fill(rgb565(COLOR_SCREEN));
-  Scene sc;
+  static Scene sc;  // 크기가 커서 static으로 (작업 공간 아끼기)
+  sc.n = 0;
   float t = (nowMs - shownStart) / 1000.0f;
   const float L = 120 - EYE_SPREAD, R = 120 + EYE_SPREAD, CY = 120;
 
@@ -730,5 +791,18 @@ void Eyes::draw(Canvas &c) {
     }
   }
 
+  // 눈은 납작해져도 글자는 그대로 보이게 따로 칠하기
   renderScene(c, sc, squash, CY);
+  if (overlay[0]) {
+    sc.n = 0;
+    addText(sc, overlay, 184);
+    renderScene(c, sc, 1, CY);
+  }
+}
+
+void Eyes::setOverlay(const char *text) {
+  if (!text) { overlay[0] = 0; return; }
+  int i = 0;
+  for (; text[i] && i < (int)sizeof(overlay) - 1; i++) overlay[i] = text[i];
+  overlay[i] = 0;
 }
