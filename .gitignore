@@ -1,0 +1,15 @@
+# 비밀 값 (공개 저장소라 절대 올리지 않기)
+firmware/secrets.h
+.env
+
+# PlatformIO / Arduino 빌드 결과
+.pio/
+build/
+*.bin
+*.elf
+
+# 편집기·OS
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
