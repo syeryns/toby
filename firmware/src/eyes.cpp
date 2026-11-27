@@ -1,248 +1,589 @@
+// 토비 눈 그리기
+//
+// 그리는 원리 (거리장 방식)
+//   화면의 점 하나하나에 대해 "가장 가까운 눈 테두리까지 몇 픽셀인가(d)"를 계산해요.
+//   d < 0  → 눈 안쪽: 눈 색
+//   d ≈ 0  → 테두리: 눈 색과 바탕을 반씩 섞어 매끈하게 (계단 현상 없음)
+//   0 < d < 발광 거리 → 바깥: 보라 빛을 점점 옅게 → 은은한 발광
+//   이 방식이면 알약·톱니·별·하트·소용돌이 같은 모양을 모두 같은 규칙으로 그릴 수 있어요.
+
 #include "eyes.h"
 #include <math.h>
+#include <initializer_list>
 #include "../config.h"
 
+#ifndef PI
+#define PI 3.14159265358979f
+#endif
+
 // ---------------------------------------------------------------
-// 표정 이름 (시리얼 모니터 출력용)
+// 색 도우미
+// ---------------------------------------------------------------
+static uint16_t rgb565(uint32_t hex) {
+  return (uint16_t)(((hex >> 8) & 0xF800) | ((hex >> 5) & 0x07E0) | ((hex >> 3) & 0x001F));
+}
+
+// a(0~255)만큼 fg를 bg 위에 섞기
+static uint16_t blend(uint8_t a, uint16_t fg, uint16_t bg) {
+  uint32_t r1 = fg >> 11, g1 = (fg >> 5) & 63, b1 = fg & 31;
+  uint32_t r0 = bg >> 11, g0 = (bg >> 5) & 63, b0 = bg & 31;
+  uint32_t r = (r1 * a + r0 * (255 - a)) / 255;
+  uint32_t g = (g1 * a + g0 * (255 - a)) / 255;
+  uint32_t b = (b1 * a + b0 * (255 - a)) / 255;
+  return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+static float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+static float lerpf(float a, float b, float t) { return a + (b - a) * t; }
+
+// ---------------------------------------------------------------
+// 기본 도형 (Prim)과 그 거리 계산
+// ---------------------------------------------------------------
+enum PrimType { P_PILL, P_SEG, P_CIRCLE, P_RING, P_ARC, P_ELLIPSE, P_STAR, P_HEART, P_GEAR, P_SPIRAL };
+
+struct Prim {
+  uint8_t type;
+  float p[8];
+  float x0, y0, x1, y1;  // 이 도형이 차지하는 대략의 네모 범위
+};
+
+// 알약: 중심(cx,cy) 반너비 hw 반높이 hh, 위/아래 둥글기, 위쪽 비스듬한 자르기(왼쪽 깊이 dL, 오른쪽 깊이 dR)
+static float sdPill(float px, float py, const float *p) {
+  float cx = p[0], cy = p[1], hw = p[2], hh = p[3];
+  float x = fabsf(px - cx), y = py - cy;
+  float r = y > 0 ? p[5] : p[4];
+  float qx = x - hw + r, qy = fabsf(y) - hh + r;
+  float d = fminf(fmaxf(qx, qy), 0.0f) + sqrtf(fmaxf(qx, 0) * fmaxf(qx, 0) + fmaxf(qy, 0) * fmaxf(qy, 0)) - r;
+  float dL = p[6], dR = p[7];
+  if (dL > 0.01f || dR > 0.01f) {
+    float ax = cx - hw, ay = cy - hh + dL;
+    float tx = 2 * hw, ty = dR - dL;
+    float len = sqrtf(tx * tx + ty * ty);
+    float nx = -ty / len, ny = tx / len;  // 아래쪽(남기는 쪽)을 향하는 방향
+    float plane = -((px - ax) * nx + (py - ay) * ny);
+    d = fmaxf(d, plane);
+  }
+  return d;
+}
+
+static float sdSeg(float px, float py, const float *p) {
+  float ax = p[0], ay = p[1], bx = p[2], by = p[3];
+  float pax = px - ax, pay = py - ay, bax = bx - ax, bay = by - ay;
+  float h = clampf((pax * bax + pay * bay) / (bax * bax + bay * bay + 1e-6f), 0, 1);
+  float dx = pax - bax * h, dy = pay - bay * h;
+  return sqrtf(dx * dx + dy * dy) - p[4];
+}
+
+static float sdArc(float px, float py, const float *p) {
+  // 중심 (cx,cy), 반지름 R, 두께의 반 half, 가운데 방향 dir, 벌어진 각의 반 ap
+  float dx = px - p[0], dy = py - p[1];
+  float phi = atan2f(dy, dx) - p[4];
+  while (phi > PI) phi -= 2 * PI;
+  while (phi < -PI) phi += 2 * PI;
+  if (fabsf(phi) <= p[5]) {
+    return fabsf(sqrtf(dx * dx + dy * dy) - p[2]) - p[3];
+  }
+  float ea = p[4] + (phi > 0 ? p[5] : -p[5]);
+  float ex = p[0] + p[2] * cosf(ea), ey = p[1] + p[2] * sinf(ea);
+  return sqrtf((px - ex) * (px - ex) + (py - ey) * (py - ey)) - p[3];
+}
+
+static float sdStar(float px, float py, const float *p) {
+  // 별 (Inigo Quilez의 별 거리 공식). 화면은 y가 아래로 커져서 뒤집어 계산
+  float x = px - p[0], y = -(py - p[1]);
+  float rot = p[4];
+  float cr = cosf(rot), sr = sinf(rot);
+  float rx = x * cr - y * sr, ry = x * sr + y * cr;
+  const int n = 5;
+  float r = p[2], m = p[3];
+  float an = PI / n, en = PI / m;
+  float acx = cosf(an), acy = sinf(an), ecx = cosf(en), ecy = sinf(en);
+  float bn = fmodf(atan2f(rx, ry) + 2 * PI * 4, 2 * an) - an;
+  float l = sqrtf(rx * rx + ry * ry);
+  float qx = l * cosf(bn), qy = l * fabsf(sinf(bn));
+  qx -= r * acx; qy -= r * acy;
+  float k = clampf(-(qx * ecx + qy * ecy), 0, r * acy / ecy);
+  qx += ecx * k; qy += ecy * k;
+  float d = sqrtf(qx * qx + qy * qy) * (qx > 0 ? 1 : -1);
+  return d - 1.0f;  // 모서리 살짝 둥글게
+}
+
+static float sdHeart(float px, float py, const float *p) {
+  // 하트 (Inigo Quilez의 하트 거리 공식), 크기 S
+  float S = p[2];
+  float x = fabsf((px - p[0]) / S), y = -(py - p[1]) / S + 0.55f;
+  float d;
+  if (y + x > 1.0f) {
+    float dx = x - 0.25f, dy = y - 0.75f;
+    d = sqrtf(dx * dx + dy * dy) - 0.35355f;
+  } else {
+    float a1 = x * x + (y - 1) * (y - 1);
+    float m = 0.5f * fmaxf(x + y, 0);
+    float a2 = (x - m) * (x - m) + (y - m) * (y - m);
+    d = sqrtf(fminf(a1, a2)) * (x - y > 0 ? 1 : -1);
+  }
+  return d * S;
+}
+
+static float sdGear(float px, float py, const float *p) {
+  // 톱니바퀴: 몸통 반지름 Rb, 톱니 높이 T, 톱니 수 n, 가운데 구멍 hole, 회전 rot
+  float dx = px - p[0], dy = py - p[1];
+  float rho = sqrtf(dx * dx + dy * dy);
+  float th = atan2f(dy, dx) - p[6];
+  float n = p[4];
+  float u = th * n / (2 * PI);
+  u -= floorf(u);
+  float arcPx = 2 * PI * fmaxf(rho, 1) / n;               // 톱니 한 칸의 둘레 길이
+  float s = clampf((0.22f - fabsf(u - 0.5f)) * arcPx + 0.5f, 0, 1);
+  float d = rho - (p[2] + p[3] * s);
+  d = fmaxf(d, p[5] - rho);  // 구멍 뚫기
+  return d;
+}
+
+static float sdSpiral(float px, float py, const float *p) {
+  // 소용돌이: 바깥 반지름 R, 감긴 횟수 turns, 두께의 반 half, 회전 rot
+  float dx = px - p[0], dy = py - p[1];
+  float rho = sqrtf(dx * dx + dy * dy);
+  float th = atan2f(dy, dx) - p[5];
+  th = fmodf(th, 2 * PI);
+  if (th < 0) th += 2 * PI;
+  float R = p[2], turns = p[3];
+  float a = R / (turns * 2 * PI);
+  float best = 1e9f;
+  for (int k = 0; k <= (int)turns + 1; k++) {
+    float rk = a * (th + 2 * PI * k);
+    if (rk > R) break;
+    best = fminf(best, fabsf(rho - rk));
+  }
+  float ea = p[5] + turns * 2 * PI;
+  float ex = p[0] + R * cosf(ea), ey = p[1] + R * sinf(ea);
+  best = fminf(best, sqrtf((px - ex) * (px - ex) + (py - ey) * (py - ey)));
+  return best - p[4];
+}
+
+static float primDist(const Prim &pr, float x, float y) {
+  const float *p = pr.p;
+  switch (pr.type) {
+    case P_PILL:   return sdPill(x, y, p);
+    case P_SEG:    return sdSeg(x, y, p);
+    case P_CIRCLE: return sqrtf((x - p[0]) * (x - p[0]) + (y - p[1]) * (y - p[1])) - p[2];
+    case P_RING:   return fabsf(sqrtf((x - p[0]) * (x - p[0]) + (y - p[1]) * (y - p[1])) - p[2]) - p[3];
+    case P_ARC:    return sdArc(x, y, p);
+    case P_ELLIPSE: {
+      float ex = (x - p[0]) / p[2], ey = (y - p[1]) / p[3];
+      return (sqrtf(ex * ex + ey * ey) - 1) * fminf(p[2], p[3]);
+    }
+    case P_STAR:   return sdStar(x, y, p);
+    case P_HEART:  return sdHeart(x, y, p);
+    case P_GEAR:   return sdGear(x, y, p);
+    case P_SPIRAL: return sdSpiral(x, y, p);
+  }
+  return 1e9f;
+}
+
+// ---------------------------------------------------------------
+// 도형 묶음(Group): 한 덩어리로 칠해지는 도형들 (예: 눈 하나, 'z' 글자 하나)
+// ---------------------------------------------------------------
+enum GroupColor { C_EYE, C_DIM, C_TEAR };
+
+struct Group {
+  Prim prims[6];
+  int n = 0;
+  uint8_t color = C_EYE;
+  bool glow = true;
+};
+
+struct Scene {
+  Group groups[8];
+  int n = 0;
+  Group &add(uint8_t color = C_EYE, bool glow = true) {
+    Group &g = groups[n < 7 ? n++ : 7];
+    g.n = 0;
+    g.color = color;
+    g.glow = glow;
+    return g;
+  }
+};
+
+static Prim &addPrim(Group &g, uint8_t type, float x0, float y0, float x1, float y1) {
+  Prim &pr = g.prims[g.n < 5 ? g.n++ : 5];
+  pr.type = type;
+  pr.x0 = x0; pr.y0 = y0; pr.x1 = x1; pr.y1 = y1;
+  return pr;
+}
+
+static void seg(Group &g, float ax, float ay, float bx, float by, float r) {
+  Prim &p = addPrim(g, P_SEG, fminf(ax, bx) - r, fminf(ay, by) - r, fmaxf(ax, bx) + r, fmaxf(ay, by) + r);
+  p.p[0] = ax; p.p[1] = ay; p.p[2] = bx; p.p[3] = by; p.p[4] = r;
+}
+static void circle(Group &g, float cx, float cy, float r) {
+  Prim &p = addPrim(g, P_CIRCLE, cx - r, cy - r, cx + r, cy + r);
+  p.p[0] = cx; p.p[1] = cy; p.p[2] = r;
+}
+static void ring(Group &g, float cx, float cy, float R, float half) {
+  float e = R + half;
+  Prim &p = addPrim(g, P_RING, cx - e, cy - e, cx + e, cy + e);
+  p.p[0] = cx; p.p[1] = cy; p.p[2] = R; p.p[3] = half;
+}
+static void arc(Group &g, float cx, float cy, float R, float half, float dir, float ap) {
+  float e = R + half;
+  Prim &p = addPrim(g, P_ARC, cx - e, cy - e, cx + e, cy + e);
+  p.p[0] = cx; p.p[1] = cy; p.p[2] = R; p.p[3] = half; p.p[4] = dir; p.p[5] = ap;
+}
+static void ellipse(Group &g, float cx, float cy, float rx, float ry) {
+  Prim &p = addPrim(g, P_ELLIPSE, cx - rx, cy - ry, cx + rx, cy + ry);
+  p.p[0] = cx; p.p[1] = cy; p.p[2] = rx; p.p[3] = ry;
+}
+static void star(Group &g, float cx, float cy, float R, float rot) {
+  Prim &p = addPrim(g, P_STAR, cx - R - 1, cy - R - 1, cx + R + 1, cy + R + 1);
+  p.p[0] = cx; p.p[1] = cy; p.p[2] = R; p.p[3] = 2.6f; p.p[4] = rot;
+}
+static void heart(Group &g, float cx, float cy, float S) {
+  Prim &p = addPrim(g, P_HEART, cx - 0.7f * S, cy - 0.65f * S, cx + 0.7f * S, cy + 0.6f * S);
+  p.p[0] = cx; p.p[1] = cy; p.p[2] = S;
+}
+static void gear(Group &g, float cx, float cy, float Rb, float T, float n, float hole, float rot) {
+  float e = Rb + T;
+  Prim &p = addPrim(g, P_GEAR, cx - e, cy - e, cx + e, cy + e);
+  p.p[0] = cx; p.p[1] = cy; p.p[2] = Rb; p.p[3] = T; p.p[4] = n; p.p[5] = hole; p.p[6] = rot;
+}
+static void spiral(Group &g, float cx, float cy, float R, float turns, float half, float rot) {
+  float e = R + half;
+  Prim &p = addPrim(g, P_SPIRAL, cx - e, cy - e, cx + e, cy + e);
+  p.p[0] = cx; p.p[1] = cy; p.p[2] = R; p.p[3] = turns; p.p[4] = half; p.p[5] = rot;
+}
+// 'z' 글자: 가운데 (x,y), 크기 s
+static void letterZ(Scene &sc, float x, float y, float s) {
+  Group &g = sc.add();
+  float h = s / 2, r = fmaxf(1.2f, s * 0.12f);
+  seg(g, x - h, y - h, x + h, y - h, r);
+  seg(g, x + h, y - h, x - h, y + h, r);
+  seg(g, x - h, y + h, x + h, y + h, r);
+}
+
+// 알약 두 개를 장면에 넣기
+static void addPills(Scene &sc, const Pill &pl) {
+  float hw = pl.w / 2, hh = pl.h / 2;
+  float rT = fminf(pl.rTop, fminf(hw, hh)), rB = fminf(pl.rBot, fminf(hw, hh));
+  float flat = clampf(pl.flatTop, 0, 0.95f) * pl.h;
+  for (int side = 0; side < 2; side++) {
+    bool left = side == 0;
+    float cx = 120 + pl.x + (left ? -pl.spread : pl.spread);
+    float cy = 120 + pl.y;
+    float dL = (left ? pl.cutOut : pl.cutIn) + pl.tilt + flat;
+    float dR = (left ? pl.cutIn : pl.cutOut) + flat;
+    Group &g = sc.add();
+    Prim &p = addPrim(g, P_PILL, cx - hw, cy - hh, cx + hw, cy + hh);
+    p.p[0] = cx; p.p[1] = cy; p.p[2] = hw; p.p[3] = hh;
+    p.p[4] = rT; p.p[5] = rB; p.p[6] = dL; p.p[7] = dR;
+  }
+}
+
+// ---------------------------------------------------------------
+// 장면을 캔버스에 칠하기
+// ---------------------------------------------------------------
+static void renderScene(Canvas &c, const Scene &sc, float squash, float squashCy) {
+  const uint16_t eyeC = rgb565(COLOR_EYE);
+  const uint16_t glowC = rgb565(COLOR_GLOW);
+  const uint16_t tearC = rgb565(COLOR_TEAR);
+  const uint16_t bgC = rgb565(COLOR_SCREEN);
+  const uint16_t dimC = blend(90, glowC, bgC);
+  const float G = GLOW_RADIUS;
+  float s = fmaxf(squash, 0.04f);
+
+  for (int gi = 0; gi < sc.n; gi++) {
+    const Group &g = sc.groups[gi];
+    if (g.n == 0) continue;
+    uint16_t col = g.color == C_EYE ? eyeC : (g.color == C_DIM ? dimC : tearC);
+    float pad = (g.glow ? G : 0) + 2;
+
+    // 이 묶음이 차지하는 범위만 계산 (빠르게)
+    float bx0 = 1e9f, by0 = 1e9f, bx1 = -1e9f, by1 = -1e9f;
+    for (int i = 0; i < g.n; i++) {
+      bx0 = fminf(bx0, g.prims[i].x0); by0 = fminf(by0, g.prims[i].y0);
+      bx1 = fmaxf(bx1, g.prims[i].x1); by1 = fmaxf(by1, g.prims[i].y1);
+    }
+    by0 = squashCy + (by0 - squashCy) * s;
+    by1 = squashCy + (by1 - squashCy) * s;
+    int x0 = (int)fmaxf(0, floorf(bx0 - pad)), x1 = (int)fminf(239, ceilf(bx1 + pad));
+    int y0 = (int)fmaxf(0, floorf(by0 - pad)), y1 = (int)fminf(239, ceilf(by1 + pad));
+
+    for (int y = y0; y <= y1; y++) {
+      float py = squashCy + (y + 0.5f - squashCy) / s;  // 납작하게 할 때는 세로를 늘려서 계산
+      for (int x = x0; x <= x1; x++) {
+        float px = x + 0.5f;
+        float d = 1e9f;
+        for (int i = 0; i < g.n; i++) {
+          const Prim &pr = g.prims[i];
+          if (px < pr.x0 - pad || px > pr.x1 + pad || py < pr.y0 - pad / s || py > pr.y1 + pad / s) continue;
+          d = fminf(d, primDist(pr, px, py));
+        }
+        if (s < 1) d *= s;
+        if (d >= (g.glow ? G : 1)) continue;
+
+        uint16_t out = c.get(x, y);
+        if (g.glow && d > 0) {
+          float k = 1 - d / G;
+          out = blend((uint8_t)(255 * GLOW_STRENGTH * k * k), glowC, out);
+        }
+        float cov = clampf(0.5f - d, 0, 1);  // 테두리는 반만 칠해서 매끈하게
+        if (cov > 0) out = blend((uint8_t)(255 * cov), col, out);
+        c.set(x, y, out);
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------
+// 표정 이름
 // ---------------------------------------------------------------
 const char *expressionName(Expression e) {
   switch (e) {
-    case EXPR_DEFAULT: return "기본 (default)";
-    case EXPR_FOCUS:   return "집중 (focus)";
-    case EXPR_PAUSED:  return "멈춘 눈 (paused)";
-    case EXPR_REST:    return "느긋한 눈 (rest)";
-    case EXPR_WAKE:    return "깨우는 얼굴 (wake)";
-    case EXPR_CHEER:   return "응원 (cheer)";
-    case EXPR_NOD:     return "끄덕 (nod)";
-    case EXPR_GLARE:   return "째려보기 (glare)";
-    case EXPR_FROWN:   return "찡그림 (frown)";
-    case EXPR_HURT:    return "서운함 (hurt)";
-    case EXPR_SULK:    return "삐짐 (sulk)";
-    case EXPR_SIGH:    return "한숨 (sigh)";
-    case EXPR_TEARY:   return "울먹 (teary)";
-    case EXPR_DIZZY:   return "어지러움 (dizzy)";
-    case EXPR_PEEK:    return "훔쳐보기 (peek)";
-    case EXPR_VANISH:  return "사라졌다 돌아오기 (vanish)";
-    default:           return "?";
+    case EXPR_DEFAULT:   return "기본 (default)";
+    case EXPR_BLINK:     return "깜빡임 (blink)";
+    case EXPR_CLOSED:    return "눈 감기 (closed)";
+    case EXPR_NOD:       return "끄덕 (nod)";
+    case EXPR_PAUSED:    return "일시정지 (paused)";
+    case EXPR_FOCUS:     return "집중 (focus)";
+    case EXPR_SURPRISED: return "놀람 (surprised)";
+    case EXPR_SLEEPY:    return "졸림 (sleepy)";
+    case EXPR_YAWN:      return "하품 (yawn)";
+    case EXPR_REST:      return "쉬는 중 (rest)";
+    case EXPR_WAKE:      return "깨우기 (wake)";
+    case EXPR_CHEER:     return "응원 (cheer)";
+    case EXPR_SPARKLE:   return "반짝 (sparkle)";
+    case EXPR_HEART:     return "하트 (heart)";
+    case EXPR_GLARE:     return "째려보기 (glare)";
+    case EXPR_FROWN:     return "찡그림 (frown)";
+    case EXPR_HURT:      return "서운함 (hurt)";
+    case EXPR_SULK:      return "삐짐 (sulk)";
+    case EXPR_SIGH:      return "한숨 (sigh)";
+    case EXPR_TEARY:     return "울먹 (teary)";
+    case EXPR_DIZZY:     return "어지러움 (dizzy)";
+    case EXPR_WARNING:   return "딴짓 경고 (warning)";
+    case EXPR_PEEK:      return "훔쳐보기 (peek)";
+    case EXPR_VANISH:    return "사라졌다 돌아오기 (vanish)";
+    default:             return "?";
   }
 }
 
-// 기본 눈 모양에서 출발
-static Face baseFace() {
-  Face f = {};
-  f.w = EYE_WIDTH;
-  f.h = EYE_HEIGHT;
-  f.r = EYE_RADIUS;
-  return f;
+// 알약 눈으로 그리는 표정인지 (알약끼리는 스르륵 섞이고, 나머지는 감았다 뜨며 바뀜)
+static bool isPill(Expression e) {
+  switch (e) {
+    case EXPR_DEFAULT: case EXPR_BLINK: case EXPR_NOD: case EXPR_PAUSED: case EXPR_WAKE:
+    case EXPR_SLEEPY: case EXPR_GLARE: case EXPR_HURT: case EXPR_SULK: case EXPR_SIGH:
+    case EXPR_TEARY: case EXPR_PEEK: case EXPR_VANISH:
+      return true;
+    default:
+      return false;
+  }
 }
 
-// 0~1 사이로 자르기
-static float clamp01(float v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
+// 깜빡여도 되는 표정
+static bool canBlink(Expression e) {
+  switch (e) {
+    case EXPR_DEFAULT: case EXPR_NOD: case EXPR_GLARE: case EXPR_HURT: case EXPR_SULK:
+    case EXPR_TEARY: case EXPR_PEEK: case EXPR_VANISH:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static Pill basePill() {
+  Pill p = {};
+  p.w = EYE_WIDTH; p.h = EYE_HEIGHT;
+  p.rTop = p.rBot = EYE_WIDTH / 2.0f;
+  p.spread = EYE_SPREAD;
+  return p;
+}
+
+static Pill lerpPill(const Pill &a, const Pill &b, float t) {
+  Pill r;
+  r.w = lerpf(a.w, b.w, t); r.h = lerpf(a.h, b.h, t);
+  r.rTop = lerpf(a.rTop, b.rTop, t); r.rBot = lerpf(a.rBot, b.rBot, t);
+  r.spread = lerpf(a.spread, b.spread, t);
+  r.x = lerpf(a.x, b.x, t); r.y = lerpf(a.y, b.y, t);
+  r.cutIn = lerpf(a.cutIn, b.cutIn, t); r.cutOut = lerpf(a.cutOut, b.cutOut, t);
+  r.tilt = lerpf(a.tilt, b.tilt, t); r.flatTop = lerpf(a.flatTop, b.flatTop, t);
+  return r;
+}
 
 // ---------------------------------------------------------------
-// 표정별 목표 모양. t = 이 표정이 시작된 뒤 지난 시간(초)
+// 알약 표정들의 목표 모양 (Figma 시트에서 잰 값을 화면 크기로 옮김). t = 표정 시작 후 초
 // ---------------------------------------------------------------
-Face Eyes::target(float t) {
-  Face f = baseFace();
-  switch (expr) {
+Pill Eyes::pillTarget(Expression e, float t) {
+  Pill p = basePill();
+  switch (e) {
     case EXPR_DEFAULT:
-      f.x = lookX;  // 두리번
-      f.y = lookY;
+      p.x = lookX; p.y = lookY;
       break;
-
-    case EXPR_FOCUS:  // 가늘게 뜬 눈
-      f.w = 60; f.h = 30; f.r = 10;
+    case EXPR_BLINK:
+      p.w = 35; p.h = 10; p.rTop = p.rBot = 5;
       break;
-
-    case EXPR_PAUSED:  // 동그란 점 눈, 깜빡이지 않음
-      f.w = 44; f.h = 44; f.r = 22;
-      break;
-
-    case EXPR_REST:  // 반쯤 내려온 눈꺼풀 + 천천히 좌우로
-      f.w = 58; f.h = 60; f.r = 16;
-      f.lidTop = 0.45f;
-      f.x = 6 * sinf(t * 0.8f);
-      break;
-
-    case EXPR_WAKE:  // 크게 뜬 눈 + 통통 튀기
-      f.w = 66; f.h = 78; f.r = 18;
-      f.y = -8 * fabsf(sinf(t * 8));
-      break;
-
-    case EXPR_CHEER:  // 웃는 초승달 눈 + 통통
-      f.w = 58; f.h = 58; f.r = 29;  // 위가 둥근 눈
-      f.lidBottom = 0.55f;
-      f.y = -5 * fabsf(sinf(t * 6));
-      break;
-
-    case EXPR_NOD:  // 1초에 두 번 위아래로
-      f.y = 14 * sinf(t * 2 * PI * 2);
-      break;
-
-    case EXPR_GLARE:  // 옆으로 흘겨보기 (눈 내리깔고 안쪽 찌푸림)
-      f.w = 58; f.h = 56;
-      f.lidTop = 0.25f;
-      f.lidInner = 0.7f;
-      f.x = 26; f.y = 4;
-      break;
-
-    case EXPR_FROWN:  // 안쪽이 내려온 눈 (화남)
-      f.h = 56;
-      f.lidInner = 0.5f;
-      break;
-
-    case EXPR_HURT:  // 바깥쪽이 처진 눈 + 아래로
-      f.h = 60;
-      f.lidOuter = 0.5f;
-      f.y = 8;
-      break;
-
-    case EXPR_SULK:  // 고개 홱 돌리기
-      f.lidInner = 0.35f;
-      f.lidTop = 0.1f;
-      f.x = -44;
-      break;
-
-    case EXPR_SIGH: {  // 2.5초마다: 천천히 감기며 아래로 → 다시 뜨기
-      float p = fmodf(t, 2.5f) / 2.0f;
-      float v = p < 1 ? sinf(PI * p) : 0;
-      f.lidTop = 0.7f * v;
-      f.lidOuter = 0.2f;
-      f.y = 10 * v;
+    case EXPR_NOD: {  // 1초에 두 번: 아래를 보는 짧은 눈 ↔ 기본
+      Pill down = basePill();
+      down.w = 30; down.h = 46; down.rTop = down.rBot = 15; down.y = 25;
+      float s = t < 1 ? (1 - cosf(4 * PI * t)) / 2 : 0;
+      p = lerpPill(p, down, s);
       break;
     }
-
-    case EXPR_TEARY:  // 처진 눈 + 떨림 + 눈물
-      f.h = 66;
-      f.lidOuter = 0.4f;
-      f.x = 1.5f * sinf(t * 40);
-      f.tear = 1;
+    case EXPR_PAUSED:  // ‖ 일시정지 기호
+      p.w = 15; p.h = 63; p.rTop = p.rBot = 7.5f; p.spread = 16;
       break;
-
-    case EXPR_DIZZY:  // 작은 동그라미 눈이 빙글빙글
-      f.w = 40; f.h = 40; f.r = 20;
-      f.x = 14 * cosf(t * 6);
-      f.y = 14 * sinf(t * 6);
+    case EXPR_WAKE:  // 크고 동그란 눈 + 통통
+      p.w = 46; p.h = 46; p.rTop = p.rBot = 23;
+      p.y = -6 * fabsf(sinf(t * 8));
       break;
-
-    case EXPR_PEEK: {  // 3초마다: 오른쪽 아래(폰 쪽)를 슬쩍 → 가운데
-      float p = fmodf(t, 3.0f);
-      if (p < 1.2f) {
-        f.x = 40; f.y = 16; f.lidTop = 0.35f;
-      }
+    case EXPR_SLEEPY:  // 반달 눈이 천천히 오르내림
+      p.w = 30; p.h = 30; p.rTop = p.rBot = 15; p.flatTop = 0.5f;
+      p.y = 2 * sinf(t * 1.2f);
+      break;
+    case EXPR_GLARE:  // 안쪽 위가 깎인 눈 (화남)
+      p.w = 33; p.h = 56; p.rTop = 3; p.rBot = 16.5f; p.y = 7; p.cutIn = 12;
+      break;
+    case EXPR_HURT:  // 바깥쪽 위가 깎인 눈 (처짐)
+      p.w = 33; p.h = 56; p.rTop = 3; p.rBot = 16.5f; p.y = 7; p.cutOut = 12;
+      break;
+    case EXPR_SULK:  // 고개 홱: 오른쪽으로 비켜서 비스듬히
+      p.w = 30; p.h = 42; p.rTop = 3; p.rBot = 15; p.x = 25; p.y = 15; p.tilt = 12;
+      break;
+    case EXPR_SIGH:  // 반달 눈
+      p.w = 30; p.h = 30; p.rTop = p.rBot = 15; p.flatTop = 0.5f;
+      break;
+    case EXPR_TEARY:  // 처진 눈 + 떨림
+      p.w = 35; p.h = 58; p.rTop = 3; p.rBot = 17.5f; p.y = 8; p.cutOut = 13;
+      p.x = 1.2f * sinf(t * 30);
+      break;
+    case EXPR_PEEK: {  // 3초마다 오른쪽 아래(폰 쪽)를 슬쩍
+      float c = fmodf(t, 3.0f);
+      if (c < 1.2f) { p.x = 32; p.y = 18; p.h = 50; }
       break;
     }
-
-    case EXPR_VANISH: {  // 4초마다: 오른쪽으로 나감 → 왼쪽에서 들어옴
-      float p = fmodf(t, 4.0f);
-      if (p < 2.0f)      f.x = 220;
-      else if (p < 2.1f) f.x = -220;
-      else               f.x = 0;
+    case EXPR_VANISH: {  // 4초마다 오른쪽으로 나갔다가 왼쪽에서 들어오기
+      float c = fmodf(t, 4.0f);
+      if (c < 2.0f)      p.x = 220;
+      else if (c < 2.1f) p.x = -220;
+      else               p.x = 0;
       break;
     }
-
     default:
       break;
   }
-  return f;
-}
-
-float Eyes::morphSpeed() const {
-  switch (expr) {
-    case EXPR_SULK:   return MORPH_SPEED * 2.5f;  // 홱!
-    case EXPR_VANISH: return MORPH_SPEED * 0.4f;  // 천천히 미끄러지기
-    case EXPR_NOD:
-    case EXPR_DIZZY:
-    case EXPR_WAKE:
-    case EXPR_CHEER:
-    case EXPR_TEARY:  return MORPH_SPEED * 3.0f;  // 빠른 움직임은 잘 따라가게
-    default:          return MORPH_SPEED;
-  }
-}
-
-bool Eyes::blinkAllowed() const {
-  return expr != EXPR_PAUSED && expr != EXPR_DIZZY && expr != EXPR_WAKE;
+  return p;
 }
 
 // ---------------------------------------------------------------
 // 시작 · 표정 바꾸기
 // ---------------------------------------------------------------
-void Eyes::begin(unsigned long now) {
-  cur = baseFace();
+uint32_t Eyes::rnd() {  // 간단한 난수 (xorshift)
+  uint32_t x = seedState;
+  x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+  seedState = x;
+  return x;
+}
+int Eyes::rndRange(int lo, int hi) { return hi <= lo ? lo : lo + (int)(rnd() % (uint32_t)(hi - lo)); }
+
+void Eyes::begin(uint32_t now, uint32_t seed) {
+  seedState = seed ? seed : 12345;
+  cur = basePill();
   lastUpdate = now;
-  exprStart = now;
-  randomSeed(esp_random());
+  shownStart = now;
   scheduleBlink(now, false);
-  nextLook = now + random(LOOK_MIN_MS, LOOK_MAX_MS);
+  nextLook = now + rndRange(LOOK_MIN_MS, LOOK_MAX_MS);
 }
 
-void Eyes::setExpression(Expression e, unsigned long now) {
-  expr = e;
-  exprStart = now;
+void Eyes::startChange(Expression e, uint32_t now) {
+  want = e;
+  if (isPill(shown) && isPill(e) && swapPhase == 0) {
+    shown = e;  // 알약끼리: 숫자만 옮겨 가며 스르륵
+    shownStart = now;
+  } else if (swapPhase == 0) {
+    swapPhase = 1;  // 기호 표정: 납작하게 감고 → 바꾸고 → 뜨기
+    swapStart = now;
+  }
+  // 감는 중이면 다 감았을 때 want로 바뀌어요
+}
+
+void Eyes::setExpression(Expression e, uint32_t now) {
   playUntil = 0;
+  startChange(e, now);
 }
 
-void Eyes::play(Expression e, unsigned long durationMs, unsigned long now) {
-  if (playUntil == 0) returnTo = expr;  // 잠깐 표정 전의 표정을 기억
-  expr = e;
-  exprStart = now;
+void Eyes::play(Expression e, uint32_t durationMs, uint32_t now) {
+  if (playUntil == 0) returnTo = want;
   playUntil = now + durationMs;
+  startChange(e, now);
 }
 
-void Eyes::scheduleBlink(unsigned long now, bool allowDouble) {
-  if (allowDouble && random(100) < DOUBLE_BLINK_PERCENT) {
-    nextBlink = now + 120;  // 바로 한 번 더
+void Eyes::scheduleBlink(uint32_t now, bool allowDouble) {
+  if (allowDouble && rndRange(0, 100) < DOUBLE_BLINK_PERCENT) {
+    nextBlink = now + 120;
+    secondBlink = true;
   } else {
-    nextBlink = now + random(BLINK_MIN_MS, BLINK_MAX_MS);
+    nextBlink = now + rndRange(BLINK_MIN_MS, BLINK_MAX_MS);
+    secondBlink = false;
   }
 }
 
 // ---------------------------------------------------------------
 // 매 프레임 계산
 // ---------------------------------------------------------------
-void Eyes::update(unsigned long now) {
+void Eyes::update(uint32_t now) {
   float dt = (now - lastUpdate) / 1000.0f;
   lastUpdate = now;
-  timeSec = now / 1000.0f;
+  nowMs = now;
 
-  // 잠깐 표정이 끝났으면 원래 표정으로
   if (playUntil != 0 && now >= playUntil) {
-    expr = returnTo;
-    exprStart = now;
     playUntil = 0;
+    startChange(returnTo, now);
   }
 
-  // 두리번: 기본 표정일 때만 가끔 시선 옮기기
-  if (expr == EXPR_DEFAULT && now >= nextLook) {
-    if (random(100) < LOOK_CENTER_PERCENT) {
+  // 기호 표정 전환: 감기 → 바꾸기 → 뜨기
+  if (swapPhase == 1) {
+    float p = (now - swapStart) / (float)SWAP_HALF_MS;
+    squash = 1 - clampf(p, 0, 1);
+    if (p >= 1) {
+      shown = want;
+      shownStart = now;
+      if (isPill(shown)) cur = pillTarget(shown, 0);  // 새 모양에서 바로 시작
+      swapPhase = 2;
+      swapStart = now;
+    }
+  } else if (swapPhase == 2) {
+    float p = (now - swapStart) / (float)SWAP_HALF_MS;
+    squash = clampf(p, 0, 1);
+    if (p >= 1) {
+      swapPhase = 0;
+      squash = 1;
+      if (want != shown) startChange(want, now);  // 그사이 또 바뀌었으면 이어서
+    }
+  }
+
+  // 두리번 (기본 표정일 때만)
+  if (shown == EXPR_DEFAULT && now >= nextLook) {
+    if (rndRange(0, 100) < LOOK_CENTER_PERCENT) {
       lookX = 0; lookY = 0;
     } else {
-      lookX = random(-LOOK_RANGE_X, LOOK_RANGE_X + 1);
-      lookY = random(-LOOK_RANGE_Y, LOOK_RANGE_Y + 1);
+      lookX = rndRange(-LOOK_RANGE_X, LOOK_RANGE_X + 1);
+      lookY = rndRange(-LOOK_RANGE_Y, LOOK_RANGE_Y + 1);
     }
-    nextLook = now + random(LOOK_MIN_MS, LOOK_MAX_MS);
+    nextLook = now + rndRange(LOOK_MIN_MS, LOOK_MAX_MS);
   }
 
-  // 목표 모양 쪽으로 조금씩 따라가기 → 부드러운 전환의 비결
-  Face tg = target((now - exprStart) / 1000.0f);
-  float k = 1.0f - expf(-morphSpeed() * dt);
+  // 알약 모양을 목표 쪽으로 조금씩 따라가기
+  if (isPill(shown)) {
+    Pill tg = pillTarget(shown, (now - shownStart) / 1000.0f);
+    float speed = MORPH_SPEED;
+    if (shown == EXPR_SULK) speed *= 2.5f;                 // 홱!
+    if (shown == EXPR_VANISH) speed *= 0.4f;               // 천천히 미끄러지기
+    if (shown == EXPR_NOD || shown == EXPR_WAKE || shown == EXPR_TEARY) speed *= 3;
+    if (fabsf(tg.x - cur.x) > 300) cur.x = tg.x;           // 화면 반대편으로 순간이동
+    cur = lerpPill(cur, tg, 1.0f - expf(-speed * dt));
+  }
 
-  // 화면 반대편으로 순간이동해야 하는 경우(사라졌다 돌아오기)는 바로 옮기기
-  if (fabsf(tg.x - cur.x) > 300) cur.x = tg.x;
-
-  cur.w += (tg.w - cur.w) * k;
-  cur.h += (tg.h - cur.h) * k;
-  cur.r += (tg.r - cur.r) * k;
-  cur.x += (tg.x - cur.x) * k;
-  cur.y += (tg.y - cur.y) * k;
-  cur.lidTop += (tg.lidTop - cur.lidTop) * k;
-  cur.lidOuter += (tg.lidOuter - cur.lidOuter) * k;
-  cur.lidInner += (tg.lidInner - cur.lidInner) * k;
-  cur.lidBottom += (tg.lidBottom - cur.lidBottom) * k;
-  cur.tear = tg.tear;
-
-  // 깜빡임: 정해 둔 시각이 되면 감았다 뜨기
-  if (!blinking && blinkAllowed() && now >= nextBlink) {
+  // 깜빡임
+  if (!blinking && canBlink(shown) && swapPhase == 0 && now >= nextBlink) {
     blinking = true;
     blinkStart = now;
   }
@@ -250,79 +591,144 @@ void Eyes::update(unsigned long now) {
     float p = (now - blinkStart) / (float)BLINK_DURATION_MS;
     if (p >= 1) {
       blinking = false;
-      blinkScale = 1;
-      // 방금 게 "두 번째 깜빡임"이었으면 연달아 또 하지 않기
-      bool allowDouble = !pendingDouble;
-      scheduleBlink(now, allowDouble);
-      pendingDouble = allowDouble && (nextBlink - now < 200);
+      blinkAmt = 0;
+      scheduleBlink(now, !secondBlink);
     } else {
-      blinkScale = 1 - 0.92f * sinf(PI * p);  // 0→감기→뜨기
+      blinkAmt = sinf(PI * p);
     }
-  } else if (!blinkAllowed()) {
-    blinkScale = 1;
-    if (now >= nextBlink) scheduleBlink(now, false);
+  } else if (!canBlink(shown) && now >= nextBlink) {
+    scheduleBlink(now, false);
   }
 }
 
 // ---------------------------------------------------------------
-// 그리기
+// 그리기: 지금 표정을 도형 묶음(장면)으로 만들어 칠하기
 // ---------------------------------------------------------------
-void Eyes::drawEye(TFT_eSprite &spr, bool left) {
-  float w = cur.w;
-  float h = cur.h * blinkScale;
-  if (h < 2) h = 2;
+void Eyes::draw(Canvas &c) {
+  c.fill(rgb565(COLOR_SCREEN));
+  Scene sc;
+  float t = (nowMs - shownStart) / 1000.0f;
+  const float L = 120 - EYE_SPREAD, R = 120 + EYE_SPREAD, CY = 120;
 
-  float half = EYE_GAP / 2.0f + w / 2.0f;
-  float cx = 120 + cur.x + (left ? -half : half);
-  float cy = 120 + cur.y;
-  int x0 = (int)(cx - w / 2);
-  int y0 = (int)(cy - h / 2);
-  int iw = (int)w, ih = (int)h;
+  if (isPill(shown)) {
+    Pill p = cur;
+    if (blinkAmt > 0) {  // 깜빡임: Figma "깜빡임" 모양(가로 막대)으로 잠깐
+      Pill shut = p;
+      shut.h = 10; shut.w = fmaxf(p.w, 35); shut.rTop = shut.rBot = 5;
+      shut.cutIn = shut.cutOut = shut.tilt = shut.flatTop = 0;
+      p = lerpPill(p, shut, blinkAmt);
+    }
+    addPills(sc, p);
 
-  int r = (int)cur.r;
-  if (r > ih / 2) r = ih / 2;
-  if (r > iw / 2) r = iw / 2;
+    // 알약 표정의 덧붙임 그림
+    if (shown == EXPR_WAKE) {  // 느낌표
+      float b = -3 * fabsf(sinf(t * 8));
+      Group &g = sc.add();
+      seg(g, 120, 34 + b, 120, 58 + b, 4);
+      circle(g, 120, 70 + b, 4.5f);
+    } else if (shown == EXPR_SLEEPY) {  // z z
+      float f = 3 * sinf(t * 2);
+      letterZ(sc, 120 + 61, CY - 65 + f, 13);
+      letterZ(sc, 120 + 78, CY - 85 + f * 1.3f, 9);
+    } else if (shown == EXPR_SIGH) {  // 입김 ~
+      float drift = 6 * fmodf(t, 1.6f);
+      Group &g = sc.add();
+      arc(g, 120 + 58 + drift, CY + 48, 8, 1.6f, -PI / 2, 1.1f);
+      arc(g, 120 + 74 + drift, CY + 48, 8, 1.6f, -PI / 2, 1.1f);
+    } else if (shown == EXPR_TEARY) {  // 눈물 (왼눈 아래로 떨어짐)
+      float k = fmodf(t, 1.4f) / 1.4f;
+      float ty = CY + 46 + k * 30;
+      float tx = 120 + cur.x - cur.spread;
+      Group &g = sc.add(C_TEAR, false);
+      circle(g, tx, ty, 4.5f);
+      seg(g, tx, ty - 10, tx, ty - 1, 1.6f);
+    }
+  } else {
+    switch (shown) {
+      case EXPR_CLOSED:  // ‿ ‿
+        for (float ex : {L, R}) { Group &g = sc.add(); arc(g, ex, CY - 18, 24, 4, PI / 2, 1.05f); }
+        break;
 
-  // 1) 흰 눈
-  spr.fillRoundRect(x0, y0, iw, ih, r, EYE_COLOR);
+      case EXPR_FOCUS: {  // ⚙ ⚙ 돌아가는 톱니
+        Group &g1 = sc.add(); gear(g1, L, CY, 21, 6, 8, 6.5f, t * 1.5f);
+        Group &g2 = sc.add(); gear(g2, R, CY, 21, 6, 8, 6.5f, -t * 1.5f + 0.2f);
+        break;
+      }
 
-  // 바깥쪽·안쪽 x 좌표 (왼눈은 왼쪽이 바깥, 오른눈은 오른쪽이 바깥)
-  int outerX = left ? x0 - 1 : x0 + iw;
-  int innerX = left ? x0 + iw : x0 - 1;
+      case EXPR_SURPRISED: {  // ◯ ◯ (처음에 살짝 커졌다 돌아옴)
+        float pop = 1 + 0.15f * expf(-t * 6);
+        for (float ex : {L, R}) { Group &g = sc.add(); ring(g, ex, CY, 22 * pop, 4.5f); }
+        break;
+      }
 
-  // 2) 검은 눈꺼풀로 덮어서 표정 만들기
-  float lt = clamp01(cur.lidTop);
-  if (lt > 0.01f) {
-    spr.fillRect(x0 - 1, y0 - 1, iw + 2, (int)(ih * lt) + 1, BG_COLOR);
+      case EXPR_YAWN: {  // > < + 하품 입 + z
+        float m = 1 + 0.15f * sinf(t * 2);
+        Group &a = sc.add();
+        seg(a, L - 18, CY - 16, L + 14, CY - 2, 4); seg(a, L + 14, CY - 2, L - 18, CY + 12, 4);
+        Group &b = sc.add();
+        seg(b, R + 18, CY - 16, R - 14, CY - 2, 4); seg(b, R - 14, CY - 2, R + 18, CY + 12, 4);
+        Group &mo = sc.add(); ellipse(mo, 120, CY + 48, 10 * m, 14 * m);
+        letterZ(sc, 120 + 65, CY - 68 + 3 * sinf(t * 2), 12);
+        break;
+      }
+
+      case EXPR_REST: {  // ‿ ‿ + 작은 미소 (천천히 숨쉬기)
+        float br = 2 * sinf(t * 1.5f);
+        for (float ex : {L, R}) { Group &g = sc.add(); arc(g, ex, CY - 18 + br, 24, 4, PI / 2, 1.05f); }
+        Group &m = sc.add(); arc(m, 120, CY + 24 + br, 26, 3, PI / 2, 0.75f);
+        break;
+      }
+
+      case EXPR_CHEER: {  // ^ ^ + 반짝 별 (통통)
+        float b = -5 * fabsf(sinf(t * 6));
+        for (float ex : {L, R}) { Group &g = sc.add(); arc(g, ex, CY + 14 + b, 22, 4.5f, -PI / 2, 0.95f); }
+        Group &s = sc.add(); star(s, 120 + 72, CY - 57 + b, 9 * (1 + 0.15f * sinf(t * 10)), t * 2);
+        break;
+      }
+
+      case EXPR_SPARKLE: {  // ★ ★
+        float k = 1 + 0.08f * sinf(t * 6);
+        for (float ex : {L, R}) { Group &g = sc.add(); star(g, ex, CY + 2, 23 * k, 0.15f * sinf(t * 3)); }
+        break;
+      }
+
+      case EXPR_HEART: {  // ♥ ♥ 두근두근
+        float beat = fmaxf(0, sinf(t * 7));
+        float S = 28 * (1 + 0.12f * beat * beat);
+        for (float ex : {L, R}) { Group &g = sc.add(); heart(g, ex, CY, S); }
+        break;
+      }
+
+      case EXPR_FROWN: {  // > < (부르르)
+        float j = 1.0f * sinf(t * 40);
+        Group &a = sc.add();
+        seg(a, L - 16 + j, CY - 14, L + 14 + j, CY, 4); seg(a, L + 14 + j, CY, L - 16 + j, CY + 14, 4);
+        Group &b = sc.add();
+        seg(b, R + 16 + j, CY - 14, R - 14 + j, CY, 4); seg(b, R - 14 + j, CY, R + 16 + j, CY + 14, 4);
+        break;
+      }
+
+      case EXPR_DIZZY:  // 소용돌이 빙글빙글
+        for (float ex : {L, R}) { Group &g = sc.add(); spiral(g, ex, CY, 22, 2.0f, 3.5f, -t * 6); }
+        break;
+
+      case EXPR_WARNING: {  // ⊗ ⊗ 깜빡깜빡
+        float k = 1 + 0.06f * sinf(t * 10);
+        for (float ex : {L, R}) {
+          Group &fill = sc.add(C_DIM, false); circle(fill, ex, CY, 23 * k);
+          Group &g = sc.add();
+          ring(g, ex, CY, 24 * k, 4);
+          float a = 12 * k;
+          seg(g, ex - a, CY - a, ex + a, CY + a, 3.5f);
+          seg(g, ex - a, CY + a, ex + a, CY - a, 3.5f);
+        }
+        break;
+      }
+
+      default:
+        break;
+    }
   }
-  float lo = clamp01(cur.lidOuter);
-  if (lo > 0.01f) {
-    spr.fillTriangle(outerX, y0 - 1, innerX, y0 - 1, outerX, y0 + (int)(ih * lo), BG_COLOR);
-  }
-  float li = clamp01(cur.lidInner);
-  if (li > 0.01f) {
-    spr.fillTriangle(innerX, y0 - 1, outerX, y0 - 1, innerX, y0 + (int)(ih * li), BG_COLOR);
-  }
-  float lb = clamp01(cur.lidBottom);
-  if (lb > 0.01f) {
-    int ry = (int)(ih * 0.7f);
-    int rx = (int)(w * 0.8f);
-    int ecy = y0 + (int)(ih * (1 - lb)) + ry;
-    spr.fillEllipse((int)cx, ecy, rx, ry, BG_COLOR);
-  }
 
-  // 3) 눈물 (왼눈 바깥쪽 아래에서 떨어짐)
-  if (left && cur.tear > 0.5f) {
-    float p = fmodf(timeSec, 1.2f) / 1.2f;
-    int tx = x0 + 8;
-    int ty = y0 + ih + 6 + (int)(p * 46);
-    spr.fillCircle(tx, ty, 4, EYE_COLOR);
-    spr.fillTriangle(tx - 4, ty, tx + 4, ty, tx, ty - 9, EYE_COLOR);
-  }
-}
-
-void Eyes::draw(TFT_eSprite &spr) {
-  spr.fillSprite(BG_COLOR);
-  drawEye(spr, true);
-  drawEye(spr, false);
+  renderScene(c, sc, squash, CY);
 }
