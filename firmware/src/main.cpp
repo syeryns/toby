@@ -1,112 +1,129 @@
-// 토비 펌웨어 1단계: 뼈대
-// 하는 일: 화면 켜기 → 90도 회전 → 방향 확인 화면 → 누른 곳에 점 찍기
-// (눈·타이머·상태는 2단계 이후에 붙여요)
+// 토비 펌웨어 2단계: 눈 그리기 + 깜빡임 + 표정 전환
+// 시험용: 화면을 한 번 누를 때마다 다음 표정으로 넘어가요.
+// (언제 어떤 표정을 보일지는 3·4단계에서 상태·센서와 연결해요)
 
 #include <Arduino.h>
 #include <Wire.h>
 #include <TFT_eSPI.h>
 #include "../config.h"
+#include "eyes.h"
 
 TFT_eSPI tft;
+TFT_eSprite frame(&tft);  // 보이지 않는 종이: 여기에 다 그린 뒤 한 번에 화면으로 보내요
+Eyes eyes;
 
 // ---------------------------------------------------------------
-// 터치 칩 CST816S
-// I2C라는 두 가닥 통신선(SDA, SCL)으로 "지금 손가락이 어디 있나"를 물어봐요.
+// 터치 칩 CST816S (1단계에서 확인한 코드 그대로)
 // ---------------------------------------------------------------
-const uint8_t CST816S_ADDR = 0x15;  // 터치 칩의 I2C 주소
+const uint8_t CST816S_ADDR = 0x15;
 
 void touchBegin() {
-  // 터치 칩을 한 번 껐다 켜서(리셋) 깨끗한 상태로 시작
   pinMode(TOUCH_RST, OUTPUT);
   digitalWrite(TOUCH_RST, LOW);
   delay(10);
   digitalWrite(TOUCH_RST, HIGH);
   delay(50);
-
   pinMode(TOUCH_INT, INPUT_PULLUP);
   Wire.begin(TOUCH_SDA, TOUCH_SCL);
 }
 
-// 손가락이 닿아 있으면 true와 함께 원래(회전 전) 좌표를 돌려줘요.
 bool touchRead(int &rawX, int &rawY) {
   Wire.beginTransmission(CST816S_ADDR);
-  Wire.write(0x02);  // 0x02번부터 읽기: 손가락 개수, X, Y
-  if (Wire.endTransmission(false) != 0) return false;  // 칩이 자는 중이면 대답 없음
-
+  Wire.write(0x02);
+  if (Wire.endTransmission(false) != 0) return false;
   if (Wire.requestFrom(CST816S_ADDR, (uint8_t)5) != 5) return false;
   uint8_t fingers = Wire.read();
   uint8_t xh = Wire.read(), xl = Wire.read();
   uint8_t yh = Wire.read(), yl = Wire.read();
   if (fingers == 0) return false;
-
   rawX = ((xh & 0x0F) << 8) | xl;
   rawY = ((yh & 0x0F) << 8) | yl;
   return true;
 }
 
-// 화면을 돌렸으니 터치 좌표도 같은 각도로 돌려야 손가락 아래에 점이 찍혀요.
-void rotateTouch(int rawX, int rawY, int &x, int &y) {
-  const int W = 240, H = 240;
-  switch (SCREEN_ROTATION) {
-    case 1:  x = rawY;          y = W - 1 - rawX; break;
-    case 2:  x = W - 1 - rawX;  y = H - 1 - rawY; break;
-    case 3:  x = H - 1 - rawY;  y = rawX;         break;
-    default: x = rawX;          y = rawY;         break;
+// ---------------------------------------------------------------
+// 시험용: 표정 차례로 보여 주기
+// ---------------------------------------------------------------
+Expression testExpr = EXPR_DEFAULT;
+
+void showExpression(Expression e, unsigned long now) {
+  switch (e) {
+    case EXPR_WAKE:
+      eyes.setExpression(EXPR_DEFAULT, now);
+      eyes.play(e, WAKE_MS, now);
+      Serial.printf("[표정] %s — %d초 뒤 기본으로\n", expressionName(e), WAKE_MS / 1000);
+      break;
+    case EXPR_CHEER:
+      eyes.setExpression(EXPR_DEFAULT, now);
+      eyes.play(e, CHEER_MS, now);
+      Serial.printf("[표정] %s — %d초 뒤 기본으로\n", expressionName(e), CHEER_MS / 1000);
+      break;
+    case EXPR_NOD:
+      eyes.setExpression(EXPR_DEFAULT, now);
+      eyes.play(e, NOD_MS, now);
+      Serial.printf("[표정] %s — %d초 뒤 기본으로\n", expressionName(e), NOD_MS / 1000);
+      break;
+    default:
+      eyes.setExpression(e, now);
+      Serial.printf("[표정] %s\n", expressionName(e));
+      break;
   }
-}
-
-// ---------------------------------------------------------------
-// 방향 확인 화면
-// ---------------------------------------------------------------
-void drawTestScreen() {
-  tft.fillScreen(TFT_BLACK);
-
-  // 원형 화면 테두리
-  tft.drawCircle(120, 120, 118, TFT_WHITE);
-  tft.drawCircle(120, 120, 117, TFT_WHITE);
-
-  // 위쪽: 화살표 + TOP
-  tft.fillTriangle(120, 14, 108, 34, 132, 34, TFT_CYAN);
-  tft.setTextDatum(MC_DATUM);  // 글자를 가운데 정렬
-  tft.setTextColor(TFT_CYAN, TFT_BLACK);
-  tft.drawString("TOP", 120, 50, 4);
-
-  // 가운데 원
-  tft.drawCircle(120, 120, 30, TFT_DARKGREY);
-
-  // 아래 안내
-  tft.setTextColor(TFT_WHITE, TFT_BLACK);
-  tft.drawString("touch me", 120, 185, 2);
-  tft.drawString("rot " + String(SCREEN_ROTATION), 120, 205, 2);
 }
 
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("[toby] 1단계 시작");
+  Serial.println("[toby] 2단계: 눈 시험");
 
-  tft.init();                       // 화면 켜기 (백라이트도 같이 켜짐)
-  tft.setRotation(SCREEN_ROTATION); // 90도 회전
-  drawTestScreen();
+  tft.init();
+  tft.setRotation(SCREEN_ROTATION);
+  tft.fillScreen(BG_COLOR);
+
+  // 8비트 색 = 240x240 그림 한 장에 약 57KB. 흰 눈·검은 바탕에는 충분해요.
+  frame.setColorDepth(8);
+  if (frame.createSprite(240, 240) == nullptr) {
+    Serial.println("[toby] 오류: 그림 메모리를 못 잡았어요");
+    while (true) delay(1000);
+  }
 
   touchBegin();
-  Serial.println("[toby] 화면·터치 준비 완료. 화면을 눌러 보세요.");
+  eyes.begin(millis());
+
+  Serial.println("[toby] 화면을 한 번 누를 때마다 다음 표정이 나와요. 순서:");
+  for (int i = 0; i < EXPR_COUNT; i++) {
+    Serial.printf("  %2d. %s\n", i + 1, expressionName((Expression)i));
+  }
+  showExpression(testExpr, millis());
 }
 
-unsigned long lastPrint = 0;
+bool wasTouching = false;
+unsigned long lastTap = 0;
+unsigned long fpsStart = 0;
+int frames = 0;
 
 void loop() {
-  int rawX, rawY;
-  if (touchRead(rawX, rawY)) {
-    int x, y;
-    rotateTouch(rawX, rawY, x, y);
-    tft.fillCircle(x, y, TOUCH_DOT_RADIUS, TFT_YELLOW);
+  unsigned long now = millis();
 
-    // 시리얼 모니터에 좌표 출력 (너무 많이 찍히지 않게 0.1초 간격)
-    if (millis() - lastPrint > 100) {
-      lastPrint = millis();
-      Serial.printf("touch raw(%d,%d) -> screen(%d,%d)\n", rawX, rawY, x, y);
-    }
+  // 터치: 손가락이 "닿는 순간"에만 한 번 넘기기
+  int rx, ry;
+  bool touching = touchRead(rx, ry);
+  if (touching && !wasTouching && now - lastTap > 250) {
+    lastTap = now;
+    testExpr = (Expression)((testExpr + 1) % EXPR_COUNT);
+    showExpression(testExpr, now);
   }
-  delay(15);
+  wasTouching = touching;
+
+  // 눈 계산 → 보이지 않는 종이에 그리기 → 화면으로 한 번에 보내기
+  eyes.update(now);
+  eyes.draw(frame);
+  frame.pushSprite(0, 0);
+
+  // 1초마다 초당 프레임 수(FPS) 출력
+  frames++;
+  if (now - fpsStart >= 1000) {
+    Serial.printf("[FPS] %d\n", frames);
+    frames = 0;
+    fpsStart = now;
+  }
 }
