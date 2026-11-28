@@ -1,5 +1,6 @@
-// 토비 펌웨어 3단계: 상태 기계 + 터치 제스처 + 타이머
-// 흐름: 터치 칩 → 제스처 구분(gesture) → 상태 기계(study) → 얼굴(eyes)
+// 토비 펌웨어 4단계: IMU 반응(흔들기·넘어짐) + 공부 중 랜덤 응원
+// 흐름: 터치 칩 → 제스처(gesture) → 상태 기계(study) ─┐
+//       IMU → 움직임 판정(motion) · 랜덤 응원(reactions) ─┴→ 얼굴(eyes)
 
 #include <Arduino.h>
 #include <Wire.h>
@@ -8,12 +9,16 @@
 #include "eyes.h"
 #include "gesture.h"
 #include "study.h"
+#include "motion.h"
+#include "reactions.h"
 
 TFT_eSPI tft;
 TFT_eSprite frame(&tft);  // 보이지 않는 종이: 여기에 다 그린 뒤 한 번에 화면으로 보내요
 Eyes eyes;
 GestureDetector gestures;
 Study study;
+Motion motion;
+Reactions reactions;
 
 // eyes.cpp가 그림을 그릴 수 있게 스프라이트를 Canvas 모양으로 감싸기
 struct SpriteCanvas : Canvas {
@@ -49,9 +54,55 @@ bool touchRead() {
 }
 
 // ---------------------------------------------------------------
+// IMU QMI8658: 보드 안 기울기·흔들림 센서 (터치 칩과 같은 I2C 선)
+// ---------------------------------------------------------------
+uint8_t imuAddr = 0;  // 0이면 못 찾음
+
+void imuWrite(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(imuAddr);
+  Wire.write(reg);
+  Wire.write(val);
+  Wire.endTransmission();
+}
+
+bool imuBegin() {
+  for (uint8_t addr : {0x6B, 0x6A}) {  // 보드에 따라 두 주소 중 하나
+    Wire.beginTransmission(addr);
+    Wire.write(0x00);  // WHO_AM_I
+    if (Wire.endTransmission(false) != 0) continue;
+    if (Wire.requestFrom(addr, (uint8_t)1) == 1 && Wire.read() == 0x05) {
+      imuAddr = addr;
+      imuWrite(0x02, 0x40);  // CTRL1: 여러 바이트를 이어서 읽기
+      imuWrite(0x03, 0x16);  // CTRL2: 가속도 ±4g, 117Hz
+      imuWrite(0x08, 0x01);  // CTRL7: 가속도 켜기
+      delay(30);
+      return true;
+    }
+  }
+  return false;
+}
+
+// 가속도 읽기 (단위 g. 가만히 있으면 크기가 1)
+bool imuRead(float &ax, float &ay, float &az) {
+  if (!imuAddr) return false;
+  Wire.beginTransmission(imuAddr);
+  Wire.write(0x35);  // AX_L부터 6바이트
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(imuAddr, (uint8_t)6) != 6) return false;
+  int16_t v[3];
+  for (int i = 0; i < 3; i++) {
+    uint8_t lo = Wire.read(), hi = Wire.read();
+    v[i] = (int16_t)((hi << 8) | lo);
+  }
+  const float LSB_PER_G = 8192.0f;  // ±4g 범위
+  ax = v[0] / LSB_PER_G; ay = v[1] / LSB_PER_G; az = v[2] / LSB_PER_G;
+  return true;
+}
+
+// ---------------------------------------------------------------
 // 상태 → 표정 (PRD "상황별 표정")
 // ---------------------------------------------------------------
-Expression faceFor(uint32_t now) {
+Expression stateFace(uint32_t now) {
   switch (study.state()) {
     case ST_STUDY:  return study.waking(now) ? EXPR_WAKE : EXPR_FOCUS;
     case ST_PAUSED: return EXPR_PAUSED;
@@ -63,7 +114,7 @@ Expression faceFor(uint32_t now) {
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("[toby] 3단계: 상태 기계 + 터치 + 타이머");
+  Serial.println("[toby] 4단계: IMU 반응 + 랜덤 응원");
   if (FAST_TEST) Serial.println("[toby] ⚠ 빠른 시험 모드: 1분 = 1초");
 
   tft.init();
@@ -78,13 +129,34 @@ void setup() {
   }
 
   touchBegin();
+  Wire.setClock(400000);  // I2C 빠르게 (터치 + IMU를 매 프레임 읽어서)
+
+  // IMU: 켤 때 방향을 "똑바로"로 기억 (토비를 세운 채로 켜기)
+  if (imuBegin()) {
+    float sx = 0, sy = 0, sz = 0, ax, ay, az;
+    int n = 0;
+    for (int i = 0; i < 20; i++) {
+      if (imuRead(ax, ay, az)) { sx += ax; sy += ay; sz += az; n++; }
+      delay(10);
+    }
+    if (n > 0) motion.calibrate(sx / n, sy / n, sz / n);
+    Serial.printf("[IMU] 찾음 (주소 0x%02X), 똑바른 방향 기억함\n", imuAddr);
+  } else {
+    Serial.println("[IMU] ⚠ 못 찾음: 흔들기·넘어짐 반응 없이 돌아가요");
+  }
+
   uint32_t now = millis();
   eyes.begin(now, esp_random());
   study.begin(now);
+  reactions.begin(now, esp_random());
   Serial.printf("[상태] %s · 모드 %s\n", stateName(study.state()), modeName(study.nextMode()));
 }
 
 Expression lastFace = EXPR_DEFAULT;
+uint32_t frownUntil = 0;   // 흔들기 → 찡그림
+uint32_t cheerUntil = 0;   // 랜덤 응원
+Expression cheerFace = EXPR_CHEER;
+bool wasFallen = false;
 StudyState lastState = ST_IDLE;
 uint32_t fpsStart = 0;
 int frames = 0;
@@ -110,8 +182,34 @@ void loop() {
                   modeName(study.mode()), modeName(study.nextMode()));
   }
 
-  // 3) 상태에 맞는 표정과 글자
-  Expression face = faceFor(now);
+  // 3) IMU: 넘어짐 · 흔들기
+  float ax, ay, az;
+  if (imuRead(ax, ay, az)) {
+    if (motion.update(now, ax, ay, az)) {
+      frownUntil = now + FROWN_MS;
+      Serial.println("[IMU] 흔들기 → 찡그림");
+    }
+    if (motion.fallen() != wasFallen) {
+      wasFallen = motion.fallen();
+      Serial.printf("[IMU] %s (기울기 %.0f도)\n", wasFallen ? "넘어짐 → 어지러움" : "세움 → 원래 얼굴", motion.tiltDeg());
+    }
+  }
+
+  // 4) 공부 중 랜덤 응원 (깨우는 얼굴일 땐 기다리기)
+  bool studying = study.state() == ST_STUDY && !study.waking(now);
+  Expression c = reactions.cheerDue(now, studying);
+  if (c != EXPR_COUNT) {
+    cheerFace = c;
+    cheerUntil = now + CHEER_MS;
+    Serial.printf("[응원] %s\n", expressionName(c));
+  }
+  if (!studying) cheerUntil = 0;
+
+  // 5) 표정 고르기: 넘어짐 > 흔들기 > 응원 > 상태 표정
+  Expression face = stateFace(now);
+  if (motion.fallen()) face = EXPR_DIZZY;
+  else if (now < frownUntil) face = EXPR_FROWN;
+  else if (now < cheerUntil) face = cheerFace;
   if (face != lastFace) {
     eyes.setExpression(face, now);
     lastFace = face;
@@ -119,7 +217,7 @@ void loop() {
   eyes.setOverlay(study.overlay(now));
   eyes.setRing(study.ringFraction(now));
 
-  // 4) 그리기
+  // 6) 그리기
   eyes.update(now);
   eyes.draw(canvas);
   frame.pushSprite(0, 0);

@@ -3,8 +3,6 @@
 #include <string.h>
 #include "../config.h"
 
-// 1분이 몇 밀리초인가 (빠른 시험 모드면 1초)
-static const uint32_t MINUTE_MS = FAST_TEST ? 1000 : 60000;
 
 const char *stateName(StudyState s) {
   switch (s) {
