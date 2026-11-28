@@ -227,8 +227,8 @@ void loop() {
   frame.pushSprite(0, 0);
 
   frames++;
-  if (now - fpsStart >= 1000) {
-    Serial.printf("[FPS] %d\n", frames);
+  if (now - fpsStart >= FPS_PRINT_MS) {
+    Serial.printf("[FPS] %d\n", (int)(frames * 1000UL / (now - fpsStart)));
     frames = 0;
     fpsStart = now;
   }
