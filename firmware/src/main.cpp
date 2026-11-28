@@ -113,7 +113,11 @@ Expression stateFace(uint32_t now) {
 
 void setup() {
   Serial.begin(115200);
-  delay(300);
+  // USB 메시지 통로: 노트북 쪽 시리얼 모니터와 연결될 때까지 최대 2초 기다리기
+  // (안 기다리면 켜자마자 보내는 메시지가 사라질 수 있어요. 모니터가 없어도 2초 뒤엔 그냥 시작)
+  uint32_t waitStart = millis();
+  while (!Serial && millis() - waitStart < 2000) delay(10);
+  delay(100);
   Serial.println("[toby] 4단계: IMU 반응 + 랜덤 응원");
   if (FAST_TEST) Serial.println("[toby] ⚠ 빠른 시험 모드: 1분 = 1초");
 
