@@ -2,11 +2,32 @@
 #include <math.h>
 #include "../config.h"
 
+// 켤 때 잰 방향에서 가장 가까운 센서 축(±X, ±Y, ±Z)을 "위"로 정해요.
+// 그래서 기준은 항상 정확히 지면에 수직이에요 (조금 기울여 켜도 괜찮아요).
+// config.h의 IMU_UP_AXIS를 정해 두면 켤 때 방향과 상관없이 그 축을 써요.
 void Motion::calibrate(float ax, float ay, float az) {
-  float n = sqrtf(ax * ax + ay * ay + az * az);
-  if (n < 0.5f) return;  // 이상한 값이면 무시
-  rx = ax / n; ry = ay / n; rz = az / n;
+  int axis = IMU_UP_AXIS;  // 0 = 자동, 1 +X, 2 -X, 3 +Y, 4 -Y, 5 +Z, 6 -Z
+  if (axis == 0) {
+    float n = sqrtf(ax * ax + ay * ay + az * az);
+    if (n < 0.5f) return;  // 이상한 값이면 무시
+    float fx = fabsf(ax), fy = fabsf(ay), fz = fabsf(az);
+    if (fx >= fy && fx >= fz)      axis = ax > 0 ? 1 : 2;
+    else if (fy >= fx && fy >= fz) axis = ay > 0 ? 3 : 4;
+    else                           axis = az > 0 ? 5 : 6;
+  }
+  rx = ry = rz = 0;
+  switch (axis) {
+    case 1: rx = 1; break;  case 2: rx = -1; break;
+    case 3: ry = 1; break;  case 4: ry = -1; break;
+    case 5: rz = 1; break;  default: rz = -1; break;
+  }
+  upAxis = axis;
   hasRef = true;
+}
+
+const char *Motion::upAxisName() const {
+  static const char *names[] = {"?", "+X", "-X", "+Y", "-Y", "+Z", "-Z"};
+  return names[upAxis >= 0 && upAxis <= 6 ? upAxis : 0];
 }
 
 bool Motion::update(uint32_t now, float ax, float ay, float az) {

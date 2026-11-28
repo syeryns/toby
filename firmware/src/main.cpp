@@ -169,7 +169,7 @@ void setup() {
   touchBegin();
   Wire.setClock(400000);  // I2C 빠르게 (터치 + IMU를 1초에 50번 읽어서)
 
-  // IMU: 켤 때 방향을 "똑바로"로 기억 (토비를 세운 채로 켜기)
+  // IMU: 켤 때 방향에서 가장 가까운 센서 축을 "위"로 (조금 기울어도 괜찮지만, 눕힌 채 켜지는 말기)
   if (imuBegin()) {
     float sx = 0, sy = 0, sz = 0, ax, ay, az;
     int n = 0;
@@ -178,7 +178,7 @@ void setup() {
       delay(10);
     }
     if (n > 0) motion.calibrate(sx / n, sy / n, sz / n);
-    Serial.printf("[IMU] 찾음 (주소 0x%02X), 똑바른 방향 기억함\n", imuAddr);
+    Serial.printf("[IMU] 찾음 (주소 0x%02X) · 위쪽 축: %s (지면에 수직 기준)\n", imuAddr, motion.upAxisName());
   } else {
     Serial.println("[IMU] ⚠ 못 찾음: 흔들기·넘어짐 반응 없이 돌아가요");
   }

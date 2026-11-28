@@ -6,8 +6,9 @@
 
 class Motion {
  public:
-  // 켤 때 방향을 "똑바로"로 기억하기 (처음 몇 번 잰 값을 평균)
+  // "위" 방향 정하기: 켤 때 잰 방향에서 가장 가까운 센서 축 (= 정확히 지면에 수직)
   void calibrate(float ax, float ay, float az);
+  const char *upAxisName() const;  // 고른 축 이름 ("+Y" 등)
 
   // 1초에 50번. 흔들기가 막 판정됐으면 true
   bool update(uint32_t now, float ax, float ay, float az);
@@ -16,7 +17,8 @@ class Motion {
   float tiltDeg() const { return tilt; }  // 똑바른 방향에서 기운 각도
 
  private:
-  float rx = 0, ry = 0, rz = 1;  // 똑바른 방향 (단위 벡터)
+  float rx = 0, ry = 0, rz = 1;  // 위 방향 (센서 축 하나)
+  int upAxis = 0;
   bool hasRef = false;
   float tilt = 0;
 
