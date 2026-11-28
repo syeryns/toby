@@ -53,7 +53,34 @@ uint32_t Study::blockStudyMs(uint32_t now) const {
 }
 uint32_t Study::todayStudyMs(uint32_t now) const {
   bool inBlock = st == ST_STUDY || st == ST_PAUSED;
-  return todayAccum + (inBlock ? blockStudyMs(now) : 0);
+  uint32_t session = st == ST_IDLE ? 0 : sessionAccum + (inBlock ? blockStudyMs(now) : 0);
+  return todayAccum + (countsToday ? session : 0);
+}
+
+// ---------------------------------------------------------------
+// 기록
+// ---------------------------------------------------------------
+SessionSummary Study::current(uint32_t now) const {
+  SessionSummary s;
+  bool inBlock = st == ST_STUDY || st == ST_PAUSED;
+  s.startMs = sessionStart;
+  s.endMs = now;
+  s.mode = curMode;
+  s.studyMs = sessionAccum + (inBlock ? blockStudyMs(now) : 0);
+  s.pomodoros = pomodoros;
+  return s;
+}
+
+bool Study::takeEnded(SessionSummary &out) {
+  if (!endedReady) return false;
+  out = ended;
+  endedReady = false;
+  return true;
+}
+
+void Study::newDay() {
+  todayAccum = 0;
+  if (st != ST_IDLE) countsToday = false;  // 지금 세션은 어제(시작한 날) 것
 }
 uint32_t Study::restMs(uint32_t now) const {
   return st == ST_REST ? now - restStart : 0;
@@ -119,7 +146,8 @@ void Study::startBlock(uint32_t now) {
 }
 
 void Study::startRest(uint32_t now) {
-  todayAccum += blockStudyMs(now);  // 끝난 공부 구간을 누계에 넣기
+  if (curMode != MODE_FLOW && blockStudyMs(now) >= studyLenMs()) pomodoros++;  // 끝까지 마친 뽀모도로
+  sessionAccum += blockStudyMs(now);  // 끝난 공부 구간을 세션 합계에 넣기
   blockAccum = 0;
   st = ST_REST;
   restStart = now;
@@ -127,7 +155,10 @@ void Study::startRest(uint32_t now) {
 }
 
 void Study::endSession(uint32_t now) {
-  if (st == ST_STUDY || st == ST_PAUSED) todayAccum += blockStudyMs(now);
+  ended = current(now);  // 기록용 요약
+  endedReady = true;
+  if (countsToday) todayAccum += ended.studyMs;
+  sessionAccum = 0;
   blockAccum = 0;
   st = ST_IDLE;
   wakeUntil = 0;
@@ -145,8 +176,12 @@ void Study::cycleMode(uint32_t now) {
 // ---------------------------------------------------------------
 void Study::tap(uint32_t now) {
   switch (st) {
-    case ST_IDLE:  // 공부 시작
+    case ST_IDLE:  // 공부 시작 = 새 세션
       curMode = selMode;
+      sessionStart = now;
+      sessionAccum = 0;
+      pomodoros = 0;
+      countsToday = true;
       startBlock(now);
       break;
     case ST_STUDY:

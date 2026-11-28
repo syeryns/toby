@@ -1,6 +1,7 @@
-// 토비 펌웨어 4단계: IMU 반응(흔들기·넘어짐) + 공부 중 랜덤 응원
+// 토비 펌웨어 5단계: 테두리 링(오늘 누계 색) + 플래시 기록 + NTP 시간 + 새벽 3시 규칙
 // 흐름: 터치 칩 → 제스처(gesture) → 상태 기계(study) ─┐
-//       IMU → 움직임 판정(motion) · 랜덤 응원(reactions) ─┴→ 얼굴(eyes)
+//       IMU → 움직임 판정(motion) · 랜덤 응원(reactions) ─┼→ 얼굴(eyes)
+//       Wi-Fi 시간(clock) → 기록(daylog, 플래시) ─────────┘
 
 #include <Arduino.h>
 #include <Wire.h>
@@ -11,6 +12,9 @@
 #include "study.h"
 #include "motion.h"
 #include "reactions.h"
+#include "daylog.h"
+#include "flashstore.h"
+#include "clock.h"
 
 TFT_eSPI tft;
 TFT_eSprite frame(&tft);  // 보이지 않는 종이: 여기에 다 그린 뒤 한 번에 화면으로 보내요
@@ -19,6 +23,12 @@ GestureDetector gestures;
 Study study;
 Motion motion;
 Reactions reactions;
+FlashStorage flash;
+DayLog daylog(flash);
+bool flashOk = false;
+bool logReady = false;   // 시간을 받고 오늘 기록을 불러왔나
+int32_t curDay = 0;      // 지금 "기록용 날짜" (새벽 3시 기준)
+uint32_t lastCheckpoint = 0;
 
 // eyes.cpp가 그림을 그릴 수 있게 스프라이트를 Canvas 모양으로 감싸기
 struct SpriteCanvas : Canvas {
@@ -134,6 +144,30 @@ void sensorTask(void *) {
 }
 
 // ---------------------------------------------------------------
+// 세션 요약 → 기록 한 줄 (시간을 받았으면 한국 시간, 아니면 0 = 날짜 모름)
+// ---------------------------------------------------------------
+SessionRecord toRecord(const SessionSummary &ss, uint32_t nowMs) {
+  SessionRecord r = {};
+  if (Clock::hasTime()) {
+    uint32_t t = Clock::localSec();
+    r.start = t - (nowMs - ss.startMs) / 1000;
+    r.end = t - (nowMs - ss.endMs) / 1000;
+  }
+  r.totalSec = ss.studyMs / 1000;
+  r.netSec = r.totalSec;  // 딴짓 감지는 v0.3 → 지금은 순공 = 총 공부
+  r.mode = (uint8_t)ss.mode;
+  r.pomodoros = ss.pomodoros;
+  return r;
+}
+
+// 링 색: 오늘 누계 단계 (0 / ~2h / ~4h / ~6h / 6h+)
+uint32_t stageColor(int stage) {
+  static const uint32_t colors[5] = {RING_STAGE0_COLOR, RING_STAGE1_COLOR, RING_STAGE2_COLOR,
+                                     RING_STAGE3_COLOR, RING_STAGE4_COLOR};
+  return colors[stage < 0 ? 0 : (stage > 4 ? 4 : stage)];
+}
+
+// ---------------------------------------------------------------
 // 상태 → 표정 (PRD "상황별 표정")
 // ---------------------------------------------------------------
 Expression stateFace(uint32_t now) {
@@ -188,6 +222,16 @@ void setup() {
   study.begin(now);
   reactions.begin(now, esp_random());
 
+  // 기록: 플래시 준비 + 전원이 꺼져 못 끝낸 세션 마무리
+  flashOk = flash.begin();
+  if (flashOk) {
+    daylog.recover();
+    Serial.printf("[기록] 플래시 준비됨 (기록 %d개)\n", daylog.count());
+  } else {
+    Serial.println("[기록] ⚠ 플래시를 못 열었어요: 기록 없이 돌아가요");
+  }
+  Clock::begin();  // Wi-Fi로 시간 받기 시작 (기다리지 않고 바로 다음으로)
+
   // 센서 일꾼 시작 (코어 0). 이제부터 터치·IMU는 이 일꾼만 읽어요
   xTaskCreatePinnedToCore(sensorTask, "sensors", 4096, nullptr, 2, nullptr, 0);
   Serial.printf("[상태] %s · 모드 %s\n", stateName(study.state()), modeName(study.nextMode()));
@@ -231,6 +275,26 @@ void loop() {
     Serial.printf("[터치] %s\n", gestureName(g));
   }
 
+  // 2-1) 시간 받기 진행 · 오늘 기록 불러오기 · 새벽 3시 확인
+  Clock::update();
+  if (!logReady && Clock::hasTime()) {
+    curDay = dayIndex(Clock::localSec());
+    if (flashOk) {
+      daylog.prune(curDay);
+      uint32_t baseSec = daylog.netSecForDay(curDay);
+      study.addTodayBase(baseSec * 1000UL);
+      int y, m, d;
+      dayToDate(curDay, y, m, d);
+      Serial.printf("[기록] 오늘(%d-%02d-%02d) 누계 %lu분 불러옴\n", y, m, d, (unsigned long)(baseSec / 60));
+    }
+    logReady = true;
+  }
+  if (logReady && dayIndex(Clock::localSec()) != curDay) {
+    curDay = dayIndex(Clock::localSec());
+    study.newDay();
+    Serial.println("[하루] 새벽 3시 → 새 날: 오늘 누계 0, 링 0단계");
+  }
+
   // 3) 시간 흐름 (뽀모도로 자동 전환)
   study.update(now);
 
@@ -238,6 +302,23 @@ void loop() {
     lastState = study.state();
     Serial.printf("[상태] %s · 지금 모드 %s · 다음 모드 %s\n", stateName(study.state()),
                   modeName(study.mode()), modeName(study.nextMode()));
+  }
+
+  // 3-1) 기록 저장: 세션이 끝나면 한 줄, 공부 중엔 1분마다 진행 상황
+  if (flashOk) {
+    SessionSummary ss;
+    if (study.takeEnded(ss)) {
+      if (ss.studyMs >= 1000) {
+        daylog.finish(toRecord(ss, now));
+        Serial.printf("[기록] 세션 저장: 공부 %lu초, 뽀모도로 %d개%s\n", (unsigned long)(ss.studyMs / 1000),
+                      ss.pomodoros, Clock::hasTime() ? "" : " (날짜 모름)");
+      } else {
+        flash.remove(CURRENT_PATH);  // 1초도 안 한 세션은 버리기
+      }
+    } else if (study.inSession() && now - lastCheckpoint >= CHECKPOINT_SEC * 1000UL) {
+      daylog.checkpoint(toRecord(study.current(now), now));
+      lastCheckpoint = now;
+    }
   }
 
   // 4) IMU: 흔들기 · 넘어짐
@@ -270,7 +351,11 @@ void loop() {
     lastFace = face;
   }
   eyes.setOverlay(study.overlay(now));
-  eyes.setRing(study.ringFraction(now));
+  // 링: 길이 = 뽀모도로 남은 비율 (대기·쭉 가기는 꽉 찬 원), 색 = 오늘 누계 단계
+  int stage = ringStage(study.todayStudyMs(now), 60 * MINUTE_MS);
+  float frac = study.ringFraction(now);
+  if (frac < 0) frac = stage == 0 ? 0 : 1;  // 대기·쭉 가기: 공부한 날이면 꽉 찬 원, 아직이면 바탕만
+  eyes.setRing(frac, stageColor(stage));
 
   // 7) 그리기 → 화면으로 보내기 (각각 걸린 시간도 재요)
   eyes.update(now);

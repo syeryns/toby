@@ -79,8 +79,8 @@ class Eyes {
 
   // 시간 화면: 눈 대신 크게 띄울 글자 (숫자 0-9, ':', '/', 'h', 'm', ' ', '@'=∞). nullptr면 눈으로
   void setOverlay(const char *text);
-  // 얼굴 화면 둘레 링: 남은 비율 (0~1). 음수면 링 없음
-  void setRing(float fraction) { ringFrac = fraction; }
+  // 얼굴 화면 둘레 링: 채울 비율 (0~1, 음수면 링 없음)과 색 (0xRRGGBB, 오늘 누계 단계 색)
+  void setRing(float fraction, uint32_t colorHex);
 
   // 매 프레임: 계산 → 그리기
   void update(uint32_t now);

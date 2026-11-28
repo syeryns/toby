@@ -100,7 +100,6 @@
 // ---------------------------------------------------------------
 #define BIG_TEXT_SCALE   2.3f   // 숫자 크기 (기본 글자의 몇 배)
 #define BIG_TEXT_MAX_W   168    // 숫자 줄의 최대 너비(픽셀). 넘으면 자동으로 작아져요
-#define COLOR_RING  0x5AA9F0    // 둘레 링 파랑 (Figma 링 색)
 #define RING_RADIUS  103        // 링 반지름 (화면 반지름 120). 케이스에 가려 안 보이면 줄이기
 #define RING_WIDTH     8        // 링 두께
 
@@ -146,3 +145,25 @@
 // 시리얼 모니터
 // ---------------------------------------------------------------
 #define FPS_PRINT_MS  10000   // [FPS] 줄을 몇 밀리초마다 찍을지 (10000 = 10초)
+
+// ---------------------------------------------------------------
+// 시간 · 하루 · 기록 (5단계)
+// ---------------------------------------------------------------
+#define TIMEZONE_HOURS      9     // 한국 시간 = 세계 표준시 + 9시간
+#define DAY_START_HOUR      3     // 하루가 바뀌는 시각 (새벽 3시)
+#define DAY_START_MINUTE    0     //  시험할 땐 지금부터 2~3분 뒤로 바꿔 보면 돼요
+#define KEEP_DAYS          60     // 보드에 남겨 둘 기록 (최근 60일)
+#define CHECKPOINT_SEC     60     // 공부 중 이만큼마다 진행 상황 저장 (전원이 꺼져도 남게)
+#define WIFI_TIMEOUT_MS 20000     // Wi-Fi에 이만큼 안에 못 붙으면 포기하고 끄기
+#define WIFI_RETRY_MIN     10     // 시간을 못 받았으면 몇 분 뒤 다시 시도
+#define TIME_RESYNC_HOURS  24     // 시간을 다시 맞추는 간격
+
+// ---------------------------------------------------------------
+// 링 색 = 오늘 누계 5단계 (PRD: 얕은 바다 → 깊은 바다, 6h+는 심해 발광 청록)
+// ---------------------------------------------------------------
+#define RING_TRACK_COLOR  0x16213A   // 링 바탕 (빈 부분)
+#define RING_STAGE0_COLOR 0x3A4A6A   // 0    아직 공부 안 함 (뽀모도로 남은 비율만 옅게)
+#define RING_STAGE1_COLOR 0x9FD8F5   // ~2h  얕은 바다
+#define RING_STAGE2_COLOR 0x5AA9F0   // ~4h
+#define RING_STAGE3_COLOR 0x2E5FE0   // ~6h  깊은 바다
+#define RING_STAGE4_COLOR 0x3DFFE6   // 6h+  심해 발광 청록

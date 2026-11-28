@@ -351,6 +351,8 @@ static void addBigText(Scene &sc, const char *s, float maxK, float maxW) {
 // ---------------------------------------------------------------
 // 장면을 캔버스에 칠하기
 // ---------------------------------------------------------------
+static uint32_t ringColorHex = RING_STAGE1_COLOR;  // 링 색 (오늘 누계 단계에 따라 setRing에서 바뀜)
+
 static inline uint16_t swap16(uint16_t v) { return (uint16_t)((v >> 8) | (v << 8)); }
 
 static void renderScene(Canvas &c, const Scene &sc, float squash, float squashCy) {
@@ -361,8 +363,8 @@ static void renderScene(Canvas &c, const Scene &sc, float squash, float squashCy
   const uint16_t tearC = rgb565(COLOR_TEAR);
   const uint16_t bgC = rgb565(COLOR_SCREEN);
   const uint16_t dimC = blend(90, glowC, bgC);
-  const uint16_t ringC = rgb565(COLOR_RING);
-  const uint16_t trackC = blend(45, ringC, bgC);
+  const uint16_t ringC = rgb565(ringColorHex);
+  const uint16_t trackC = rgb565(RING_TRACK_COLOR);
   const float G = GLOW_RADIUS;
   float s = fmaxf(squash, 0.04f);
 
@@ -865,4 +867,9 @@ void Eyes::setOverlay(const char *text) {
   int i = 0;
   for (; text[i] && i < (int)sizeof(overlay) - 1; i++) overlay[i] = text[i];
   overlay[i] = 0;
+}
+
+void Eyes::setRing(float fraction, uint32_t colorHex) {
+  ringFrac = fraction;
+  ringColorHex = colorHex;
 }
