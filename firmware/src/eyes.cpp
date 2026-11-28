@@ -351,7 +351,11 @@ static void addBigText(Scene &sc, const char *s, float maxK, float maxW) {
 // ---------------------------------------------------------------
 // 장면을 캔버스에 칠하기
 // ---------------------------------------------------------------
+static inline uint16_t swap16(uint16_t v) { return (uint16_t)((v >> 8) | (v << 8)); }
+
 static void renderScene(Canvas &c, const Scene &sc, float squash, float squashCy) {
+  uint16_t *buf = c.buffer();     // 있으면 메모리에 바로 쓰기 (훨씬 빠름)
+  const bool sw = c.swapped();
   const uint16_t eyeC = rgb565(COLOR_EYE);
   const uint16_t glowC = rgb565(COLOR_GLOW);
   const uint16_t tearC = rgb565(COLOR_TEAR);
@@ -418,14 +422,17 @@ static void renderScene(Canvas &c, const Scene &sc, float squash, float squashCy
         if (s < 1) d *= s;
         if (d >= (g.glow ? G : 1)) continue;
 
-        uint16_t out = c.get(x, y);
+        uint16_t out;
+        if (buf) { out = buf[y * 240 + x]; if (sw) out = swap16(out); }
+        else out = c.get(x, y);
         if (g.glow && d > 0) {
           float k = 1 - d / G;
           out = blend((uint8_t)(255 * GLOW_STRENGTH * k * k), glowC, out);
         }
         float cov = clampf(0.5f - d, 0, 1);  // 테두리는 반만 칠해서 매끈하게
         if (cov > 0) out = blend((uint8_t)(255 * cov), col, out);
-        c.set(x, y, out);
+        if (buf) buf[y * 240 + x] = sw ? swap16(out) : out;
+        else c.set(x, y, out);
       }
     }
   }

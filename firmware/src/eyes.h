@@ -12,6 +12,10 @@ struct Canvas {
   virtual uint16_t get(int x, int y) = 0;
   virtual void set(int x, int y, uint16_t color) = 0;
   virtual void fill(uint16_t color) = 0;
+  // 빠른 길: 240x240 그림 메모리를 직접 쓸 수 있으면 그 주소 (없으면 nullptr)
+  // swapped = 메모리에 색을 바이트 순서 뒤집어 저장하는지 (TFT_eSPI 스프라이트가 그래요)
+  virtual uint16_t *buffer() { return nullptr; }
+  virtual bool swapped() { return false; }
   virtual ~Canvas() {}
 };
 

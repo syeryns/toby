@@ -27,6 +27,8 @@ struct SpriteCanvas : Canvas {
   uint16_t get(int x, int y) override { return s.readPixel(x, y); }
   void set(int x, int y, uint16_t c) override { s.drawPixel(x, y, c); }
   void fill(uint16_t c) override { s.fillSprite(c); }
+  uint16_t *buffer() override { return (uint16_t *)s.getPointer(); }
+  bool swapped() override { return true; }  // 16비트 스프라이트는 색을 바이트 뒤집어 저장해요
 };
 SpriteCanvas canvas(frame);
 
@@ -100,6 +102,38 @@ bool imuRead(float &ax, float &ay, float &az) {
 }
 
 // ---------------------------------------------------------------
+// 센서 일꾼: 코어 0에서 1초에 SENSOR_HZ번 터치·IMU를 읽고 판정해요
+// 그리기(코어 1)가 느려져도 센서는 일정하게 읽혀서 흔들기·터치를 놓치지 않아요.
+// 판정 결과는 "우편함"(아래 변수들)에 넣어 두고, loop()가 꺼내 가요.
+// ---------------------------------------------------------------
+portMUX_TYPE mailLock = portMUX_INITIALIZER_UNLOCKED;  // 우편함을 동시에 만지지 않게 잠그는 자물쇠
+Gesture mailGestures[8];
+int mailGestureCount = 0;
+bool mailShake = false;
+bool mailFallen = false;
+float mailTilt = 0;
+
+void sensorTask(void *) {
+  TickType_t last = xTaskGetTickCount();
+  const TickType_t period = pdMS_TO_TICKS(1000 / SENSOR_HZ);
+  while (true) {
+    uint32_t now = millis();
+    Gesture g = gestures.update(now, touchRead());
+    float ax, ay, az;
+    bool shook = false, haveImu = imuRead(ax, ay, az);
+    if (haveImu) shook = motion.update(now, ax, ay, az);
+
+    portENTER_CRITICAL(&mailLock);
+    if (g != G_NONE && mailGestureCount < 8) mailGestures[mailGestureCount++] = g;
+    if (shook) mailShake = true;
+    if (haveImu) { mailFallen = motion.fallen(); mailTilt = motion.tiltDeg(); }
+    portEXIT_CRITICAL(&mailLock);
+
+    vTaskDelayUntil(&last, period);
+  }
+}
+
+// ---------------------------------------------------------------
 // 상태 → 표정 (PRD "상황별 표정")
 // ---------------------------------------------------------------
 Expression stateFace(uint32_t now) {
@@ -133,7 +167,7 @@ void setup() {
   }
 
   touchBegin();
-  Wire.setClock(400000);  // I2C 빠르게 (터치 + IMU를 매 프레임 읽어서)
+  Wire.setClock(400000);  // I2C 빠르게 (터치 + IMU를 1초에 50번 읽어서)
 
   // IMU: 켤 때 방향을 "똑바로"로 기억 (토비를 세운 채로 켜기)
   if (imuBegin()) {
@@ -153,6 +187,9 @@ void setup() {
   eyes.begin(now, esp_random());
   study.begin(now);
   reactions.begin(now, esp_random());
+
+  // 센서 일꾼 시작 (코어 0). 이제부터 터치·IMU는 이 일꾼만 읽어요
+  xTaskCreatePinnedToCore(sensorTask, "sensors", 4096, nullptr, 2, nullptr, 0);
   Serial.printf("[상태] %s · 모드 %s\n", stateName(study.state()), modeName(study.nextMode()));
 }
 
@@ -164,42 +201,56 @@ bool wasFallen = false;
 StudyState lastState = ST_IDLE;
 uint32_t fpsStart = 0;
 int frames = 0;
+uint32_t drawUs = 0, pushUs = 0;  // 그리기·보내기에 걸린 시간 합 (느린 곳 찾기용)
 
 void loop() {
   uint32_t now = millis();
 
-  // 1) 터치 → 제스처
-  Gesture g = gestures.update(now, touchRead());
-  if (g != G_NONE) {
+  // 1) 우편함 꺼내기 (센서 일꾼이 넣어 둔 터치·흔들기·넘어짐)
+  Gesture got[8];
+  int gotCount;
+  bool shook, fallen;
+  float tilt;
+  portENTER_CRITICAL(&mailLock);
+  gotCount = mailGestureCount;
+  for (int i = 0; i < gotCount; i++) got[i] = mailGestures[i];
+  mailGestureCount = 0;
+  shook = mailShake;
+  mailShake = false;
+  fallen = mailFallen;
+  tilt = mailTilt;
+  portEXIT_CRITICAL(&mailLock);
+
+  // 2) 터치 제스처 → 상태 기계
+  bool longPressed = false;
+  for (int i = 0; i < gotCount; i++) {
+    Gesture g = got[i];
     if (g == G_TAP) study.tap(now);
     else if (g == G_DOUBLE_TAP) study.doubleTap(now);
-    else if (g == G_LONG_PRESS) study.longPress(now);
+    else if (g == G_LONG_PRESS) { study.longPress(now); longPressed = true; }
     Serial.printf("[터치] %s\n", gestureName(g));
   }
 
-  // 2) 시간 흐름 (뽀모도로 자동 전환)
+  // 3) 시간 흐름 (뽀모도로 자동 전환)
   study.update(now);
 
-  if (study.state() != lastState || g == G_LONG_PRESS) {
+  if (study.state() != lastState || longPressed) {
     lastState = study.state();
     Serial.printf("[상태] %s · 지금 모드 %s · 다음 모드 %s\n", stateName(study.state()),
                   modeName(study.mode()), modeName(study.nextMode()));
   }
 
-  // 3) IMU: 넘어짐 · 흔들기
-  float ax, ay, az;
-  if (imuRead(ax, ay, az)) {
-    if (motion.update(now, ax, ay, az)) {
-      frownUntil = now + FROWN_MS;
-      Serial.println("[IMU] 흔들기 → 찡그림");
-    }
-    if (motion.fallen() != wasFallen) {
-      wasFallen = motion.fallen();
-      Serial.printf("[IMU] %s (기울기 %.0f도)\n", wasFallen ? "넘어짐 → 어지러움" : "세움 → 원래 얼굴", motion.tiltDeg());
-    }
+  // 4) IMU: 흔들기 · 넘어짐
+  if (shook) {
+    frownUntil = now + FROWN_MS;
+    Serial.println("[IMU] 흔들기 → 찡그림");
+  }
+  if (fallen != wasFallen) {
+    wasFallen = fallen;
+    Serial.printf("[IMU] %s (기울기 %.0f도)\n", fallen ? "넘어짐 → 어지러움" : "세움 → 원래 얼굴", tilt);
   }
 
-  // 4) 공부 중 랜덤 응원 (깨우는 얼굴일 땐 기다리기)
+  // 5) 공부 중 랜덤 응원 (깨우는 얼굴일 땐 기다리기)
   bool studying = study.state() == ST_STUDY && !study.waking(now);
   Expression c = reactions.cheerDue(now, studying);
   if (c != EXPR_COUNT) {
@@ -209,9 +260,9 @@ void loop() {
   }
   if (!studying) cheerUntil = 0;
 
-  // 5) 표정 고르기: 넘어짐 > 흔들기 > 응원 > 상태 표정
+  // 6) 표정 고르기: 넘어짐 > 흔들기 > 응원 > 상태 표정
   Expression face = stateFace(now);
-  if (motion.fallen()) face = EXPR_DIZZY;
+  if (fallen) face = EXPR_DIZZY;
   else if (now < frownUntil) face = EXPR_FROWN;
   else if (now < cheerUntil) face = cheerFace;
   if (face != lastFace) {
@@ -221,15 +272,22 @@ void loop() {
   eyes.setOverlay(study.overlay(now));
   eyes.setRing(study.ringFraction(now));
 
-  // 6) 그리기
+  // 7) 그리기 → 화면으로 보내기 (각각 걸린 시간도 재요)
   eyes.update(now);
+  uint32_t t0 = micros();
   eyes.draw(canvas);
+  uint32_t t1 = micros();
   frame.pushSprite(0, 0);
+  uint32_t t2 = micros();
+  drawUs += t1 - t0;
+  pushUs += t2 - t1;
 
   frames++;
   if (now - fpsStart >= FPS_PRINT_MS) {
-    Serial.printf("[FPS] %d\n", (int)(frames * 1000UL / (now - fpsStart)));
+    Serial.printf("[FPS] %d  (한 장당 그리기 %lums + 보내기 %lums)\n", (int)(frames * 1000UL / (now - fpsStart)),
+                  (unsigned long)(drawUs / frames / 1000), (unsigned long)(pushUs / frames / 1000));
     frames = 0;
+    drawUs = pushUs = 0;
     fpsStart = now;
   }
 }

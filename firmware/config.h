@@ -114,9 +114,11 @@
 #define FALL_HOLD_MS       300    // 그 상태가 이만큼 이어져야 (살짝 건드린 건 무시)
 #define UPRIGHT_DEG         30    // 이 각도 안으로 돌아오면 "세움"
 #define UPRIGHT_HOLD_MS   1000    // 세운 상태가 이만큼 이어져야 원래 얼굴로
-#define SHAKE_G           0.6f    // 한 프레임 사이 가속도가 이만큼 확 바뀌면 흔들림 한 번 (1 = 중력만큼)
-#define SHAKE_PEAKS          4    // 이만큼 흔들림이
-#define SHAKE_WINDOW_MS    700    // 이 시간 안에 오면 "흔들기"
+#define SENSOR_HZ           50    // 터치·IMU를 1초에 몇 번 읽을지 (그리기와 따로, 코어 0에서)
+#define GRAVITY_FOLLOW    0.08f    // 평소 중력 방향을 따라가는 빠르기 (작을수록 천천히)
+#define SHAKE_G           0.5f    // 평소 중력에서 이만큼 확 벗어나면 흔들림 한 번 (1 = 중력만큼)
+#define SHAKE_PEAKS          5    // 흔들림이 이만큼 (1초에 50번 읽으니 0.1초 정도)
+#define SHAKE_WINDOW_MS    700    // 이 시간 안에 모이면 "흔들기"
 #define SHAKE_COOLDOWN_MS 3000    // 흔들기 반응 뒤 이만큼은 다시 반응 안 함
 #define FROWN_MS          2000    // 흔들기 → 찡그림 보여 주는 시간
 
