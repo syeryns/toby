@@ -706,22 +706,26 @@ void Eyes::draw(Canvas &c) {
   static Scene sc;  // 크기가 커서 static으로 (작업 공간 아끼기)
   sc.n = 0;
 
-  // 시간 화면: 눈 없이 숫자만 크게 + 둘레 링에 남은 비율
+  // 시간 화면: 눈 없이 숫자만 크게
   if (overlay[0]) {
-    if (ringFrac >= 0) {
-      const float RR = RING_RADIUS, half = RING_WIDTH / 2.0f;
-      Group &track = sc.add(C_TRACK, false);  // 바탕 고리 (전체 100%)
-      ring(track, 120, 120, RR, half);
-      float f = clampf(ringFrac, 0, 1);
-      if (f > 0.002f) {  // 12시에서 시계 방향으로 남은 만큼
-        Group &g = sc.add(C_RING, false);
-        float ap = PI * f;  // 벌어진 각의 반
-        arc(g, 120, 120, RR, half, -PI / 2 + ap, ap);
-      }
-    }
     addBigText(sc, overlay, BIG_TEXT_SCALE, BIG_TEXT_MAX_W);
     renderScene(c, sc, 1, 120);
     return;
+  }
+
+  // 얼굴 화면 둘레 링: 남은 비율만큼 12시부터 시계 방향으로
+  if (ringFrac >= 0) {
+    const float RR = RING_RADIUS, half = RING_WIDTH / 2.0f;
+    Group &track = sc.add(C_TRACK, false);  // 바탕 고리 (전체 100%)
+    ring(track, 120, 120, RR, half);
+    float f = clampf(ringFrac, 0, 1);
+    if (f > 0.002f) {
+      Group &g = sc.add(C_RING, false);
+      float ap = PI * f;  // 벌어진 각의 반
+      arc(g, 120, 120, RR, half, -PI / 2 + ap, ap);
+    }
+    renderScene(c, sc, 1, 120);  // 링은 눈이 납작해질 때도 그대로
+    sc.n = 0;
   }
   float t = (nowMs - shownStart) / 1000.0f;
   const float L = 120 - EYE_SPREAD, R = 120 + EYE_SPREAD, CY = 120;
@@ -849,8 +853,7 @@ void Eyes::draw(Canvas &c) {
   renderScene(c, sc, squash, CY);
 }
 
-void Eyes::setOverlay(const char *text, float ring) {
-  ringFrac = ring;
+void Eyes::setOverlay(const char *text) {
   if (!text) { overlay[0] = 0; return; }
   int i = 0;
   for (; text[i] && i < (int)sizeof(overlay) - 1; i++) overlay[i] = text[i];

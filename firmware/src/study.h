@@ -35,7 +35,7 @@ class Study {
 
   // 화면에 잠깐 띄울 글자 (없으면 nullptr). 남은 시간은 보이는 동안 실시간으로 줄어요
   const char *overlay(uint32_t now);
-  // 둘레 링에 보여 줄 남은 비율 0~1 (뽀모도로 남은 시간을 보여 줄 때만, 아니면 -1)
+  // 얼굴 화면 둘레 링에 보여 줄 남은 비율 0~1 (뽀모도로 공부·일시정지·휴식 중. 아니면 -1)
   float ringFraction(uint32_t now) const;
 
  private:

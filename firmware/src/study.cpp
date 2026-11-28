@@ -99,11 +99,14 @@ const char *Study::overlay(uint32_t now) {
   return text;
 }
 
+// 얼굴 화면 둘레 링: 뽀모도로의 이번 공부(또는 휴식)에서 남은 비율
 float Study::ringFraction(uint32_t now) const {
-  if (now >= textUntil) return -1;
-  if (ovKind == OV_STUDY_LEFT) return 1.0f - (float)blockStudyMs(now) / studyLenMs();
-  if (ovKind == OV_REST_LEFT)  return 1.0f - (float)restMs(now) / restLenMs();
-  return -1;
+  if (curMode == MODE_FLOW) return -1;  // 쭉 가기는 끝이 없어서 링 없음
+  float f;
+  if (st == ST_STUDY || st == ST_PAUSED) f = 1.0f - (float)blockStudyMs(now) / studyLenMs();
+  else if (st == ST_REST)                f = 1.0f - (float)restMs(now) / restLenMs();
+  else return -1;                        // 대기: 링 없음
+  return f < 0 ? 0 : (f > 1 ? 1 : f);
 }
 
 // ---------------------------------------------------------------
